@@ -1,4 +1,4 @@
-Demo Link: [http://localhost:8503](http://localhost:8503/)
+Demo Link: [https://skill-path-ai-frontend-git-main-deepika-01f0.vercel.app](https://skill-path-ai-frontend-git-main-deepika-01f0.vercel.app/)
 
 # SkillPath AI 🎓🤖
 
@@ -8,15 +8,14 @@ The deployed version features a modern **3-Tier Microservice Architecture** that
 
 ---
 
-## 🌐 Live & Local Demos
+## 🌐 Live Project Access
 
-| Environment | URL | Details |
+| Service | URL | Details |
 | :--- | :--- | :--- |
-| **Local Demo (Frontend)** | [http://localhost:8503](http://localhost:8503/) | React + Vite Single Page Application |
-| **Local API (Backend)** | [http://localhost:8002](http://localhost:8002/) | FastAPI REST API |
-| **Interactive API Docs** | [http://localhost:8002/docs](http://localhost:8002/docs) | Swagger UI Documentation |
-| **Production Frontend** | [https://skill-path-ai-frontend.vercel.app](https://skill-path-ai-frontend.vercel.app) | Deployed on Vercel |
-| **Production Backend** | [https://skillpath-ai-backend-wpr9.onrender.com](https://skillpath-ai-backend-wpr9.onrender.com) | Deployed on Render |
+| **Live Web App (Frontend)** | [https://skill-path-ai-frontend-git-main-deepika-01f0.vercel.app](https://skill-path-ai-frontend-git-main-deepika-01f0.vercel.app/) | Production web application deployed on Vercel |
+| **Live API Service (Backend)** | [https://skillpath-ai-backend-wpr9.onrender.com](https://skillpath-ai-backend-wpr9.onrender.com) | Production FastAPI microservice deployed on Render |
+| **Interactive API Documentation** | [https://skillpath-ai-backend-wpr9.onrender.com/docs](https://skillpath-ai-backend-wpr9.onrender.com/docs) | Interactive Swagger UI API documentation & testing |
+| **API Health Status** | [https://skillpath-ai-backend-wpr9.onrender.com/health](https://skillpath-ai-backend-wpr9.onrender.com/health) | Live backend service & database health check |
 
 ---
 
@@ -252,16 +251,16 @@ Fill in the essential variables:
 
 ```env
 # Frontend
-VITE_API_URL=http://localhost:8002
+VITE_API_URL=https://skillpath-ai-backend-wpr9.onrender.com
 VITE_SUPABASE_URL=https://your-project-id.supabase.co
 VITE_SUPABASE_ANON_KEY=your-supabase-anon-key
 
 # Backend
-DATABASE_URL=postgresql+asyncpg://postgres:postgres@localhost:5434/skillpath
-REDIS_URL=redis://localhost:6381/0
+DATABASE_URL=postgresql+asyncpg://postgres:your_password@your_db_host:5432/skillpath
+REDIS_URL=redis://your_redis_host:6379/0
 GROQ_API_KEY=your-groq-api-key
-FRONTEND_URL=http://localhost:8503
-ALLOWED_ORIGINS=http://localhost:8503,http://localhost:5173
+FRONTEND_URL=https://skill-path-ai-frontend-git-main-deepika-01f0.vercel.app
+ALLOWED_ORIGINS=https://skill-path-ai-frontend-git-main-deepika-01f0.vercel.app
 SECRET_KEY=your-super-secret-key
 
 # Optional: GitHub OAuth
@@ -281,10 +280,10 @@ Run all services (Frontend, Backend, PostgreSQL, and Redis) simultaneously:
 docker compose up --build
 ```
 
-Access the application:
-* **Frontend:** [http://localhost:8503](http://localhost:8503)
-* **Backend API:** [http://localhost:8002](http://localhost:8002)
-* **API Documentation:** [http://localhost:8002/docs](http://localhost:8002/docs)
+Services will be running and bound to:
+* **Frontend Application:** Port `8503`
+* **Backend REST API:** Port `8002`
+* **Interactive API Documentation:** Port `8002` (`/docs`)
 
 ---
 
@@ -326,7 +325,7 @@ npm install
 npm run dev
 ```
 
-The frontend will run on [http://localhost:8503](http://localhost:8503).
+The frontend development server will start on port `8503`.
 
 ---
 
