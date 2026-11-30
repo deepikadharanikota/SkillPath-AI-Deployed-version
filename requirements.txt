@@ -12,3 +12,4 @@ textstat>=0.7                 # readability-based difficulty scoring
 # without these, using a simpler rule-based cloze question generator instead):
 # transformers>=4.40
 # torch>=2.2
+openai>=1.0.0

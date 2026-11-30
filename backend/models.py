@@ -69,6 +69,8 @@ class QuizHistory(Base):
 
     # ── Detailed Quiz Result Fields ──
     quiz_id = Column(String, index=True, nullable=True)
+    video_id = Column(String, index=True, nullable=True)
+    video_title = Column(String, nullable=True)
     questions = Column(JSON, nullable=True)        # [{question, options, correctAnswer, explanation}]
     user_answers = Column(JSON, nullable=True)     # {questionIndex: answer}
     correct_answers = Column(JSON, nullable=True)  # {questionIndex: answer}
@@ -77,6 +79,21 @@ class QuizHistory(Base):
     percentage = Column(Float, default=0.0)
     unanswered = Column(Integer, default=0)
     completed_at = Column(String, nullable=True)   # ISO timestamp
+
+class VideoQuiz(Base):
+    """Stores reusable generated quiz question sets grounded in specific video transcripts."""
+    __tablename__ = "video_quizzes"
+    id = Column(Integer, primary_key=True, index=True)
+    video_id = Column(String, index=True, nullable=False)
+    video_title = Column(String, nullable=True)
+    module_key = Column(String, index=True, nullable=True)
+    topic = Column(String, index=True, nullable=True)
+    transcript_hash = Column(String, index=True, nullable=False)
+    difficulty = Column(String, index=True, nullable=False)
+    version = Column(Integer, default=1)
+    questions = Column(JSON, nullable=False)         # Structured question bank
+    created_at = Column(String, nullable=True)      # ISO timestamp
+    updated_at = Column(String, nullable=True)      # ISO timestamp
 
 class LearningActivity(Base):
     """Chronological log of user learning events for the dashboard timeline."""

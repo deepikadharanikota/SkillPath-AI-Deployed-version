@@ -817,6 +817,20 @@ export default function LearningView() {
                       </>
                     )}
                   </button>
+
+                  {/* Video-Specific Quiz Button */}
+                  <button
+                    onClick={() => {
+                      const vidId = activeVideo.id || activeVideo.url;
+                      navigate(`/quiz/${encodeURIComponent(currentTopic)}?module=${encodeURIComponent(effectiveModule)}&video=${encodeURIComponent(vidId)}`);
+                    }}
+                    className="btn-emerald"
+                    style={{ padding: '10px 18px', fontSize: '0.9rem', display: 'flex', alignItems: 'center', gap: '6px' }}
+                    title="Take video-specific quiz generated from this video's transcript"
+                  >
+                    <Sparkles size={16} />
+                    <span>Take Video Quiz</span>
+                  </button>
                 </div>
               </div>
 
@@ -859,12 +873,15 @@ export default function LearningView() {
                   </button>
                 ) : isUnlocked ? (
                   <button
-                    onClick={() => navigate(`/quiz/${encodeURIComponent(currentTopic)}?module=${encodeURIComponent(effectiveModule)}`)}
+                    onClick={() => {
+                      const vidParam = (activeVideo?.id || activeVideo?.url) ? `&video=${encodeURIComponent(activeVideo.id || activeVideo.url)}` : '';
+                      navigate(`/quiz/${encodeURIComponent(currentTopic)}?module=${encodeURIComponent(effectiveModule)}${vidParam}`);
+                    }}
                     className="btn-emerald"
                     style={{ padding: '8px 18px', fontSize: '0.86rem' }}
                   >
                     <Sparkles size={15} />
-                    <span>Proceed to Quiz</span>
+                    <span>Proceed to Video Quiz</span>
                     <ArrowRight size={15} />
                   </button>
                 ) : (
@@ -917,12 +934,15 @@ export default function LearningView() {
               {/* Take Quiz Button */}
               {isUnlocked ? (
                 <button
-                  onClick={() => navigate(`/quiz/${encodeURIComponent(currentTopic)}?module=${encodeURIComponent(effectiveModule)}`)}
+                  onClick={() => {
+                    const vidParam = (activeVideo?.id || activeVideo?.url) ? `&video=${encodeURIComponent(activeVideo.id || activeVideo.url)}` : '';
+                    navigate(`/quiz/${encodeURIComponent(currentTopic)}?module=${encodeURIComponent(effectiveModule)}${vidParam}`);
+                  }}
                   className="btn-emerald"
                   style={{ padding: '14px 28px', fontSize: '1rem', fontWeight: '700' }}
                 >
                   <Sparkles size={18} />
-                  <span>Start 15 Question Quiz</span>
+                  <span>Start Video Quiz</span>
                 </button>
               ) : (
                 <button
@@ -1023,6 +1043,59 @@ export default function LearningView() {
                         </span>
                       )}
                       {video.is_completed && <span style={{ color: '#10b981', fontWeight: '600' }}>✓ Watched</span>}
+                    </div>
+
+                    {/* Video Action Buttons: [Watch Video] [Take Quiz] */}
+                    <div style={{ display: 'flex', gap: '6px', marginTop: '8px' }}>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          handleSelectVideo(video);
+                        }}
+                        style={{
+                          padding: '4px 10px',
+                          fontSize: '0.75rem',
+                          borderRadius: '6px',
+                          border: isSelected ? '1px solid rgba(99, 102, 241, 0.5)' : '1px solid rgba(255, 255, 255, 0.12)',
+                          backgroundColor: isSelected ? 'rgba(99, 102, 241, 0.3)' : 'rgba(255, 255, 255, 0.05)',
+                          color: '#fff',
+                          cursor: 'pointer',
+                          fontWeight: '500',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '4px'
+                        }}
+                      >
+                        <Play size={10} fill="#fff" />
+                        <span>Watch Video</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          const vidId = video.id || video.url;
+                          navigate(`/quiz/${encodeURIComponent(currentTopic)}?module=${encodeURIComponent(effectiveModule)}&video=${encodeURIComponent(vidId)}`);
+                        }}
+                        style={{
+                          padding: '4px 10px',
+                          fontSize: '0.75rem',
+                          borderRadius: '6px',
+                          border: '1px solid rgba(16, 185, 129, 0.4)',
+                          backgroundColor: 'rgba(16, 185, 129, 0.12)',
+                          color: '#6ee7b7',
+                          fontWeight: '600',
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: '4px'
+                        }}
+                        title="Take quiz generated from this video's transcript"
+                      >
+                        <Sparkles size={11} />
+                        <span>Take Quiz</span>
+                      </button>
                     </div>
                   </div>
                 </div>

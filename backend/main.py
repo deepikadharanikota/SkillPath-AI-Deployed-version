@@ -41,7 +41,24 @@ async def lifespan(app: FastAPI):
                 "ALTER TABLE user_states ADD COLUMN IF NOT EXISTS current_ability FLOAT DEFAULT 0.5;",
                 "ALTER TABLE user_states ADD COLUMN IF NOT EXISTS created_at VARCHAR;",
                 "ALTER TABLE user_states ADD COLUMN IF NOT EXISTS updated_at VARCHAR;",
-                "ALTER TABLE user_states ADD COLUMN IF NOT EXISTS active_days JSON DEFAULT '[]'::json;",
+                "ALTER TABLE quiz_history ADD COLUMN IF NOT EXISTS video_id VARCHAR;",
+                "ALTER TABLE quiz_history ADD COLUMN IF NOT EXISTS video_title VARCHAR;",
+                "CREATE TABLE IF NOT EXISTS video_quizzes ("
+                "   id SERIAL PRIMARY KEY,"
+                "   video_id VARCHAR NOT NULL,"
+                "   video_title VARCHAR,"
+                "   module_key VARCHAR,"
+                "   topic VARCHAR,"
+                "   transcript_hash VARCHAR NOT NULL,"
+                "   difficulty VARCHAR NOT NULL,"
+                "   version INTEGER DEFAULT 1,"
+                "   questions JSON NOT NULL,"
+                "   created_at VARCHAR,"
+                "   updated_at VARCHAR"
+                ");",
+                "CREATE INDEX IF NOT EXISTS ix_video_quizzes_lookup ON video_quizzes (video_id, transcript_hash, difficulty);",
+                "CREATE INDEX IF NOT EXISTS ix_video_quizzes_video_id ON video_quizzes (video_id);",
+                "CREATE INDEX IF NOT EXISTS ix_quiz_history_video_id ON quiz_history (video_id);",
                 "CREATE INDEX IF NOT EXISTS ix_users_supabase_id ON users (supabase_id);",
                 "CREATE INDEX IF NOT EXISTS ix_quiz_history_user_id ON quiz_history (user_id);",
                 "CREATE INDEX IF NOT EXISTS ix_quiz_history_topic ON quiz_history (topic);",
@@ -116,6 +133,8 @@ async def global_exception_handler(request: Request, exc: Exception):
 app.include_router(auth.router, prefix="/auth", tags=["auth"])
 app.include_router(resume.router, prefix="/resume", tags=["resume"])
 app.include_router(quiz.router, prefix="/quiz", tags=["quiz"])
+app.include_router(quiz.video_router, prefix="/videos", tags=["videos"])
+app.include_router(quiz.video_router, prefix="/api/videos", tags=["videos"])
 app.include_router(learning.router, prefix="/learning", tags=["learning"])
 app.include_router(dashboard.router, prefix="/dashboard", tags=["dashboard"])
 

@@ -112,13 +112,36 @@ CREATE INDEX IF NOT EXISTS ix_learning_activities_id ON public.learning_activiti
 CREATE INDEX IF NOT EXISTS ix_learning_activities_user_id ON public.learning_activities (user_id);
 CREATE INDEX IF NOT EXISTS ix_learning_activities_created_at ON public.learning_activities (created_at);
 
--- 5. ROW LEVEL SECURITY (RLS) POLICIES
+-- 5. VIDEO QUIZZES TABLE (Transcript-grounded reusable quizzes)
+CREATE TABLE IF NOT EXISTS public.video_quizzes (
+    id SERIAL PRIMARY KEY,
+    video_id VARCHAR NOT NULL,
+    video_title VARCHAR,
+    module_key VARCHAR,
+    topic VARCHAR,
+    transcript_hash VARCHAR NOT NULL,
+    difficulty VARCHAR NOT NULL,
+    version INTEGER DEFAULT 1,
+    questions JSONB NOT NULL,
+    created_at VARCHAR,
+    updated_at VARCHAR
+);
+
+CREATE INDEX IF NOT EXISTS ix_video_quizzes_lookup ON public.video_quizzes (video_id, transcript_hash, difficulty);
+CREATE INDEX IF NOT EXISTS ix_video_quizzes_video_id ON public.video_quizzes (video_id);
+
+ALTER TABLE public.quiz_history ADD COLUMN IF NOT EXISTS video_id VARCHAR;
+ALTER TABLE public.quiz_history ADD COLUMN IF NOT EXISTS video_title VARCHAR;
+CREATE INDEX IF NOT EXISTS ix_quiz_history_video_id ON public.quiz_history (video_id);
+
+-- 6. ROW LEVEL SECURITY (RLS) POLICIES
 -- Protects Supabase public schema from unauthorized PostgREST API access via public anon keys.
 -- The FastAPI backend (connecting directly as postgres via DATABASE_URL) automatically bypasses RLS.
 ALTER TABLE public.users ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.user_states ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.quiz_history ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.learning_activities ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.video_quizzes ENABLE ROW LEVEL SECURITY;
 
 -- Allow authenticated users to view/update their own profile
 DO $$
@@ -161,6 +184,15 @@ BEGIN
             TO authenticated
             USING (user_id IN (SELECT id FROM public.users WHERE supabase_id = auth.uid()::text))
             WITH CHECK (user_id IN (SELECT id FROM public.users WHERE supabase_id = auth.uid()::text));
+    END IF;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies WHERE tablename = 'video_quizzes' AND policyname = 'video_quizzes_read_access'
+    ) THEN
+        CREATE POLICY video_quizzes_read_access ON public.video_quizzes
+            FOR SELECT
+            TO authenticated
+            USING (true);
     END IF;
 END $$;
 

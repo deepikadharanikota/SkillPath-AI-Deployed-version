@@ -24,6 +24,7 @@ export default function QuizView() {
 
   const currentTopic = decodeURIComponent(topicId || 'Machine Learning');
   const currentModule = searchParams.get('module') || 'intro';
+  const currentVideoId = searchParams.get('video') || '';
 
   const [quizData, setQuizData] = useState(null);
   const [currentIndex, setCurrentIndex] = useState(0);
@@ -31,6 +32,7 @@ export default function QuizView() {
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [generationStage, setGenerationStage] = useState('Extracting video transcript & generating questions...');
 
   // 30-second timer state
   const [timeLeft, setTimeLeft] = useState(QUESTION_TIME_LIMIT);
@@ -63,35 +65,49 @@ export default function QuizView() {
   const { activeQuiz: savedQuiz, setQuizSession, clearQuizSession } = useLearning();
   const queryClient = useQueryClient();
 
-  // 1. Fetch or Restore Quiz Data on Mount
+  // 1. Fetch or Restore Video-Specific Quiz Data
+  const fetchQuiz = async (forceRegenerate = false) => {
+    // Check if active quiz session already exists for this exact topic, module, and video
+    if (!forceRegenerate && savedQuiz && savedQuiz.topic === currentTopic && savedQuiz.module === currentModule && (!currentVideoId || savedQuiz.video_id === currentVideoId) && savedQuiz.questions?.length) {
+      setQuizData(savedQuiz);
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
+    setError('');
+    setGenerationStage(currentVideoId ? 'Extracting YouTube video transcript...' : 'Generating adaptive questions...');
+
+    try {
+      let data;
+      if (forceRegenerate && currentVideoId) {
+        setGenerationStage('Regenerating transcript-grounded quiz...');
+        data = await api.regenerateVideoQuiz(currentVideoId, currentModule, null, currentTopic);
+      } else {
+        data = await api.generateQuiz(currentTopic, currentModule, null, currentVideoId);
+      }
+
+      const quizPayload = {
+        ...data,
+        topic: currentTopic,
+        module: currentModule,
+        video_id: data.video_id || currentVideoId,
+        video_title: data.video_title || ''
+      };
+      setQuizData(quizPayload);
+      setQuizSession(quizPayload);
+    } catch (err) {
+      console.error('Quiz generate error:', err);
+      setError(err.message || 'Could not load quiz. Complete required videos or check video availability.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
   useEffect(() => {
-    const fetchQuiz = async () => {
-      // Check if active quiz session already exists for this exact topic and module
-      if (savedQuiz && savedQuiz.topic === currentTopic && savedQuiz.module === currentModule && savedQuiz.questions?.length) {
-        setQuizData(savedQuiz);
-        setLoading(false);
-        return;
-      }
-
-      setLoading(true);
-      setError('');
-      try {
-        const data = await api.generateQuiz(currentTopic, currentModule);
-        const quizPayload = { ...data, topic: currentTopic, module: currentModule };
-        setQuizData(quizPayload);
-        setQuizSession(quizPayload);
-      } catch (err) {
-        console.error('Quiz generate error:', err);
-        setError(err.message || 'Could not load quiz. Complete all required course videos first.');
-      } finally {
-        setLoading(false);
-      }
-    };
-
-    fetchQuiz();
-
+    fetchQuiz(false);
     return () => stopTimer();
-  }, [currentTopic, currentModule]);
+  }, [currentTopic, currentModule, currentVideoId]);
 
   // 2. Core Submission Function
   const executeSubmit = async (answersToSubmit) => {
@@ -108,7 +124,7 @@ export default function QuizView() {
       return;
     }
 
-    // Assemble final answers for all 15 questions
+    // Assemble final answers for all questions
     const finalAnswers = {};
     const questions = activeQuiz.questions || [];
     for (let i = 0; i < questions.length; i++) {
@@ -121,7 +137,9 @@ export default function QuizView() {
         activeQuiz.quiz_id,
         currentTopic,
         currentModule,
-        finalAnswers
+        finalAnswers,
+        activeQuiz.video_id || currentVideoId,
+        activeQuiz.video_title || ''
       );
       // Clean up active quiz session
       clearQuizSession();
@@ -260,7 +278,10 @@ export default function QuizView() {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', minHeight: '60vh', gap: '16px' }}>
         <RefreshCw size={38} color="#818cf8" style={{ animation: 'spin 1s linear infinite' }} />
-        <p style={{ color: 'var(--text-muted)', fontSize: '1.05rem' }}>Generating 15 Adaptive Questions via Groq AI...</p>
+        <p style={{ color: '#fff', fontSize: '1.1rem', fontWeight: '600', margin: 0 }}>{generationStage}</p>
+        <span style={{ color: 'var(--text-muted)', fontSize: '0.88rem' }}>
+          Grounding questions in YouTube video transcript for {currentTopic}...
+        </span>
         <style>{`@keyframes spin { 100% { transform: rotate(360deg); } }`}</style>
       </div>
     );
@@ -268,19 +289,32 @@ export default function QuizView() {
 
   if (error && !quizData) {
     return (
-      <div className="glass-card" style={{ maxWidth: '600px', margin: '3rem auto', padding: '2.5rem', textAlign: 'center' }}>
+      <div className="glass-card" style={{ maxWidth: '640px', margin: '3rem auto', padding: '2.5rem', textAlign: 'center' }}>
         <AlertCircle size={48} color="#f43f5e" style={{ margin: '0 auto 1rem' }} />
-        <h2 style={{ fontSize: '1.4rem', marginBottom: '8px' }}>Quiz Access Restricted</h2>
-        <p style={{ color: 'var(--text-muted)', marginBottom: '1.5rem', lineHeight: '1.5' }}>
+        <h2 style={{ fontSize: '1.4rem', marginBottom: '8px' }}>Quiz Generation Failed</h2>
+        <p style={{ color: 'var(--text-muted)', marginBottom: '1.75rem', lineHeight: '1.5', fontSize: '0.95rem' }}>
           {error}
         </p>
-        <button
-          onClick={() => navigate(`/learning/${encodeURIComponent(currentTopic)}?module=${encodeURIComponent(currentModule)}`)}
-          className="btn-primary"
-        >
-          <span>Return to Course Videos</span>
-          <ArrowRight size={16} />
-        </button>
+        <div style={{ display: 'flex', gap: '12px', justifyContent: 'center', flexWrap: 'wrap' }}>
+          <button
+            type="button"
+            onClick={() => fetchQuiz(true)}
+            className="btn-emerald"
+            style={{ padding: '10px 20px', display: 'flex', alignItems: 'center', gap: '8px' }}
+          >
+            <RefreshCw size={16} />
+            <span>Retry Quiz Generation</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate(`/learning/${encodeURIComponent(currentTopic)}?module=${encodeURIComponent(currentModule)}`)}
+            className="btn-secondary"
+            style={{ padding: '10px 20px' }}
+          >
+            <span>Return to Course Videos</span>
+            <ArrowRight size={16} />
+          </button>
+        </div>
       </div>
     );
   }
@@ -300,18 +334,30 @@ export default function QuizView() {
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
               <span style={{ fontSize: '0.82rem', color: '#818cf8', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-                Adaptive Assessment • {quizData?.difficulty?.toUpperCase()} LEVEL
+                Video Quiz • {quizData?.difficulty?.toUpperCase() || 'ADAPTIVE'} LEVEL
               </span>
               <span className="badge badge-indigo" style={{ padding: '2px 8px', fontSize: '0.75rem' }}>
-                15 Questions
+                {totalQuestions} Questions
               </span>
+              {quizData?.from_cache && (
+                <span className="badge badge-emerald" style={{ padding: '2px 8px', fontSize: '0.75rem' }}>
+                  ✓ Cached Quiz
+                </span>
+              )}
               {(quizData?.language || quizData?.dsa_language) && (
                 <span className="badge badge-purple" style={{ padding: '2px 8px', fontSize: '0.75rem' }}>
                   Language: {quizData.language || quizData.dsa_language}
                 </span>
               )}
             </div>
-            <h1 style={{ fontSize: '1.45rem', marginTop: '4px' }}>{currentTopic} — {currentModule.toUpperCase()}</h1>
+            <h1 style={{ fontSize: '1.35rem', marginTop: '6px', lineHeight: '1.3' }}>
+              {quizData?.video_title || `${currentTopic} — ${currentModule.toUpperCase()}`}
+            </h1>
+            {quizData?.video_title && (
+              <p style={{ fontSize: '0.84rem', color: 'var(--text-muted)', margin: '4px 0 0' }}>
+                Topic: {currentTopic} • Module: {currentModule.toUpperCase()}
+              </p>
+            )}
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
@@ -422,9 +468,27 @@ export default function QuizView() {
           </div>
 
           {/* Question Text */}
-          <h2 style={{ fontSize: '1.3rem', lineHeight: '1.5', marginBottom: '1.75rem', fontWeight: '600' }}>
+          <h2 style={{ fontSize: '1.3rem', lineHeight: '1.5', marginBottom: '0.75rem', fontWeight: '600' }}>
             {currentQ.question}
           </h2>
+
+          {currentQ.transcript_timestamp > 0 && (
+            <div style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '6px',
+              backgroundColor: 'rgba(99, 102, 241, 0.12)',
+              border: '1px solid rgba(99, 102, 241, 0.25)',
+              borderRadius: '6px',
+              padding: '2px 8px',
+              fontSize: '0.75rem',
+              color: '#c7d2fe',
+              marginBottom: '1.5rem'
+            }}>
+              <Clock size={12} color="#818cf8" />
+              <span>Video Timestamp: {Math.floor(currentQ.transcript_timestamp / 60)}:{String(Math.floor(currentQ.transcript_timestamp % 60)).padStart(2, '0')}</span>
+            </div>
+          )}
 
           {/* Multiple Choice Options */}
           <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', marginBottom: '2rem' }}>

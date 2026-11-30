@@ -109,12 +109,33 @@ export const api = {
   navigateTopic: (topic, module = "intro") => request("/learning/navigate", { method: "POST", body: { topic, module } }),
 
   // ── Quiz ──
-  generateQuiz: (topic, module, difficulty) => {
+  generateQuiz: (topic, module, difficulty, video_id = null, video_title = null) => {
     let url = `/quiz/generate?topic=${encodeURIComponent(topic)}&module=${encodeURIComponent(module)}`;
+    if (difficulty) url += `&difficulty=${encodeURIComponent(difficulty)}`;
+    if (video_id) url += `&video_id=${encodeURIComponent(video_id)}`;
+    if (video_title) url += `&video_title=${encodeURIComponent(video_title)}`;
+    return request(url);
+  },
+  getVideoQuiz: (video_id, difficulty = null, module = "intro", topic = "Machine Learning") => {
+    let url = `/videos/${encodeURIComponent(video_id)}/quiz?module=${encodeURIComponent(module)}&topic=${encodeURIComponent(topic)}`;
     if (difficulty) url += `&difficulty=${encodeURIComponent(difficulty)}`;
     return request(url);
   },
-  submitQuiz: (quiz_id, topic, module, answers) => request("/quiz/submit", { method: "POST", body: { quiz_id, topic, module, answers } }),
+  generateVideoQuiz: (video_id, module_key = "intro", difficulty = null, question_count = 15, topic = "Machine Learning", video_title = "") =>
+    request(`/videos/${encodeURIComponent(video_id)}/generate-quiz`, {
+      method: "POST",
+      body: { module_key, difficulty, question_count, topic, video_title },
+    }),
+  regenerateVideoQuiz: (video_id, module_key = "intro", difficulty = null, topic = "Machine Learning", video_title = "") =>
+    request(`/videos/${encodeURIComponent(video_id)}/regenerate-quiz`, {
+      method: "POST",
+      body: { module_key, difficulty, topic, video_title },
+    }),
+  submitQuiz: (quiz_id, topic, module, answers, video_id = null, video_title = null) =>
+    request("/quiz/submit", {
+      method: "POST",
+      body: { quiz_id, topic, module, answers, video_id, video_title },
+    }),
   getQuizResults: (quiz_id) => request(`/quiz/${quiz_id}/results`),
   getQuizHistory: () => request("/quiz/history"),
 

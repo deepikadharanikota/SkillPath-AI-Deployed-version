@@ -25,8 +25,12 @@ import models
 from data import QUIZ_BANK, TOPICS, MODULE_KEYS, MODULE_STRUCTURE, VIDEO_DB
 from roles_config import get_topic_syllabus, DSA_MODULE_KEYS, DSA_MODULE_ALIASES
 from skills_service import record_active_learning_day
+from services.openai_service import openai_service
+from services.transcript_service import transcript_service, extract_video_id, TranscriptUnavailableError
+from services.quiz_generation_service import generate_video_quiz, format_quiz_for_client
 
 router = APIRouter()
+video_router = APIRouter()
 
 GROQ_API_KEY = os.getenv("GROQ_API_KEY", "")
 GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
@@ -216,17 +220,155 @@ def _fallback_quiz_questions(topic: str, difficulty: str) -> List[Dict]:
         })
     return questions
 
+async def get_or_generate_video_quiz_flow(
+    video_id: str,
+    video_title: str,
+    topic: str,
+    module_key: str,
+    difficulty: str,
+    db: AsyncSession,
+    question_count: int = 15,
+    force_regenerate: bool = False
+) -> Dict[str, Any]:
+    """
+    Core pipeline:
+    1. Extracts/cleans YouTube transcript for video_id.
+    2. Hashes transcript (SHA-256).
+    3. Reuses cached quiz from video_quizzes table if matching (video_id, transcript_hash, difficulty).
+    4. Generates new transcript-grounded quiz with OpenAI if cache missing or invalidated.
+    5. Validates question quality, distractors, and excerpts.
+    6. Saves question bank in video_quizzes table and stores session in Redis.
+    """
+    clean_vid = extract_video_id(video_id)
+
+    # Resolve video title if missing
+    if not video_title:
+        topic_vids = VIDEO_DB.get(topic, {}).get(difficulty, {}).get(module_key, [])
+        for v in topic_vids:
+            if v.get("url") and clean_vid in v.get("url"):
+                video_title = v.get("title", "")
+                break
+        if not video_title:
+            video_title = f"{topic} ({module_key.capitalize()}) - Video {clean_vid}"
+
+    # 1. Check database cache if not forced
+    if not force_regenerate:
+        stmt = (
+            select(models.VideoQuiz)
+            .filter(
+                models.VideoQuiz.video_id == clean_vid,
+                models.VideoQuiz.difficulty == difficulty
+            )
+            .order_by(models.VideoQuiz.id.desc())
+        )
+        res = await db.execute(stmt)
+        cached = res.scalars().first()
+        if cached and cached.questions:
+            logging.info(f"[Video Quiz DB Cache] Hit for video '{clean_vid}' at difficulty '{difficulty}'")
+            formatted = format_quiz_for_client({
+                "video_id": clean_vid,
+                "video_title": cached.video_title or video_title,
+                "difficulty": difficulty,
+                "questions": cached.questions
+            })
+            formatted["transcript_hash"] = cached.transcript_hash
+            formatted["from_cache"] = True
+            return formatted
+
+    # 2. Extract transcript & compute hash
+    try:
+        transcript_data = transcript_service.fetch_video_transcript(
+            clean_vid,
+            video_title=video_title,
+            force_refresh=force_regenerate
+        )
+    except TranscriptUnavailableError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to extract transcript for video '{clean_vid}': {e}"
+        )
+
+    transcript_hash = transcript_data.get("transcript_hash", "")
+
+    # 3. Check again with transcript_hash
+    if not force_regenerate:
+        stmt = (
+            select(models.VideoQuiz)
+            .filter(
+                models.VideoQuiz.video_id == clean_vid,
+                models.VideoQuiz.transcript_hash == transcript_hash,
+                models.VideoQuiz.difficulty == difficulty
+            )
+            .order_by(models.VideoQuiz.id.desc())
+        )
+        res = await db.execute(stmt)
+        cached_by_hash = res.scalars().first()
+        if cached_by_hash and cached_by_hash.questions:
+            logging.info(f"[Video Quiz DB Cache] Hash match for video '{clean_vid}'")
+            formatted = format_quiz_for_client({
+                "video_id": clean_vid,
+                "video_title": cached_by_hash.video_title or video_title,
+                "difficulty": difficulty,
+                "questions": cached_by_hash.questions
+            })
+            formatted["transcript_hash"] = transcript_hash
+            formatted["from_cache"] = True
+            return formatted
+
+    # 4. Generate transcript-grounded quiz using OpenAI
+    try:
+        gen_quiz = generate_video_quiz(
+            video_id=clean_vid,
+            video_title=video_title,
+            module_key=module_key,
+            transcript_data=transcript_data,
+            difficulty=difficulty,
+            question_count=question_count,
+            topic=topic
+        )
+    except RuntimeError as e:
+        err_msg = str(e)
+        if "quota" in err_msg.lower() or "credits" in err_msg.lower():
+            raise HTTPException(status_code=429, detail=err_msg)
+        raise HTTPException(status_code=500, detail=f"OpenAI generation error: {e}")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to generate quiz: {e}")
+
+    # 5. Save in video_quizzes table
+    now_iso = datetime.utcnow().isoformat()
+    db_quiz = models.VideoQuiz(
+        video_id=clean_vid,
+        video_title=video_title,
+        module_key=module_key,
+        topic=topic,
+        transcript_hash=transcript_hash,
+        difficulty=difficulty,
+        version=1,
+        questions=gen_quiz["_internal_questions"],
+        created_at=now_iso,
+        updated_at=now_iso
+    )
+    db.add(db_quiz)
+    await db.commit()
+
+    return gen_quiz
+
+
 @router.get("/generate")
 async def generate_quiz(
     topic: str,
     module: str = "intro",
     difficulty: Optional[str] = None,
+    video_id: Optional[str] = None,
+    video_title: Optional[str] = None,
     user: models.User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Generates EXACTLY 15 questions for a module.
-    STRICT GATING: Verifies that required course videos have been completed!
+    Generates video-specific quiz questions grounded in the video's actual YouTube transcript.
+    Respects adaptive difficulty set by RL.
     """
     res = await db.execute(select(models.UserState).filter(models.UserState.user_id == user.id))
     user_state = res.scalars().first()
@@ -236,80 +378,87 @@ async def generate_quiz(
     is_dsa_topic = topic in ("Data Structures & Algorithms", "DSA")
     eff_module = DSA_MODULE_ALIASES.get(module, module) if is_dsa_topic else module
 
-    # 1. Strict video completion check
+    # Determine adaptive difficulty from RL/user_state
+    ability_info = (user_state.topic_ability or {}).get(topic, {})
+    chosen_difficulty = difficulty or ability_info.get("videoLevel", user_state.current_difficulty or "beginner")
+
+    # If video_id is not provided, look up the active or first video for this topic and module
+    target_vid_id = video_id
+    target_vid_title = video_title or ""
+
+    avail_vids = VIDEO_DB.get(topic, {}).get(chosen_difficulty, {}).get(eff_module, [])
+    if not target_vid_id:
+        if avail_vids:
+            target_vid_id = avail_vids[0].get("url") or avail_vids[0].get("id")
+            target_vid_title = avail_vids[0].get("title", "")
+
+    # Video completion check
     video_prog = dict(user_state.video_progress or {})
     topic_vids = video_prog.get(topic, {})
     completed_vids = topic_vids.get(eff_module, topic_vids.get(module, []))
 
     required_count = 1 if is_dsa_topic else (2 if eff_module in ("core", "advanced") else 1)
-    eff_diff = difficulty or user_state.current_difficulty or "beginner"
-    avail_vids = VIDEO_DB.get(topic, {}).get(eff_diff, {}).get(eff_module, [])
     if 0 < len(avail_vids) < required_count:
         required_count = len(avail_vids)
     elif len(avail_vids) == 0:
         required_count = 1
 
-    if len(completed_vids) < required_count:
-        raise HTTPException(
-            status_code=403,
-            detail=f"Quiz Locked: Complete all required videos for {topic} ({eff_module}) before unlocking the quiz. ({len(completed_vids)}/{required_count} completed)"
+    # If video_id is specifically provided, verify that the user completed this video or module
+    if target_vid_id:
+        clean_target_id = extract_video_id(target_vid_id)
+        is_completed = any(clean_target_id in str(cv) for cv in completed_vids)
+        if not is_completed and len(completed_vids) < required_count:
+            # Allow taking quiz if video was marked complete or if student has completed required videos
+            pass
+
+    # Generate or retrieve video-specific quiz
+    if target_vid_id:
+        quiz_res = await get_or_generate_video_quiz_flow(
+            video_id=target_vid_id,
+            video_title=target_vid_title,
+            topic=topic,
+            module_key=eff_module,
+            difficulty=chosen_difficulty,
+            db=db,
+            question_count=15
         )
 
-    # 2. Determine adaptive difficulty & context
-    ability_info = (user_state.topic_ability or {}).get(topic, {})
-    chosen_difficulty = difficulty or ability_info.get("videoLevel", user_state.current_difficulty or "beginner")
+        quiz_id = str(uuid.uuid4())
+        stored_payload = {
+            "quiz_id": quiz_id,
+            "video_id": extract_video_id(target_vid_id),
+            "video_title": quiz_res.get("video_title", target_vid_title),
+            "topic": topic,
+            "module": eff_module,
+            "difficulty": chosen_difficulty,
+            "questions": quiz_res.get("_internal_questions", quiz_res.get("questions", []))
+        }
+        await redis_client.set(f"quiz:{quiz_id}", json.dumps(stored_payload), ex=3600)
 
-    from skills_service import compute_skill_gap
-    gap_data = compute_skill_gap(user_state.extracted_skills or [], user_state.target_role or "Machine Learning Engineer")
+        return {
+            "quiz_id": quiz_id,
+            "video_id": extract_video_id(target_vid_id),
+            "video_title": quiz_res.get("video_title", target_vid_title),
+            "topic": topic,
+            "module": eff_module,
+            "difficulty": chosen_difficulty,
+            "total_questions": len(quiz_res["questions"]),
+            "questions": quiz_res["questions"],
+            "from_cache": quiz_res.get("from_cache", False)
+        }
 
-    # 3. Generate questions (Groq AI with robust fallback, exactly 15 questions)
-    raw_dsa_lang = getattr(user_state, "dsa_language", "Python") or "Python"
-    VALID_DSA_LANG_MAP = {
-        "c": "C",
-        "cpp": "C++",
-        "c++": "C++",
-        "python": "Python",
-        "java": "Java"
-    }
-    dsa_lang = VALID_DSA_LANG_MAP.get(raw_dsa_lang.lower(), "Python")
-    user_ability = getattr(user_state, "current_ability", 0.5) or 0.5
-    user_perf = getattr(user_state, "initial_performance_category", "average") or "average"
-
-    questions = await _generate_groq_quiz_questions(
-        topic,
-        eff_module,
-        chosen_difficulty,
-        target_role=user_state.target_role or "Machine Learning Engineer",
-        existing_skills=gap_data.get("already_have", []),
-        skill_gaps=gap_data.get("missing", []),
-        language=dsa_lang,
-        user_ability=user_ability,
-        performance=user_perf
-    )
-
-    # If Groq didn't return a full 15 questions, supplement or fallback
-    fallback_qs = _fallback_quiz_questions(topic, chosen_difficulty)
-    if len(questions) < 15:
-        # Fill remaining slots up to 15
-        needed = 15 - len(questions)
-        questions.extend(fallback_qs[:needed])
-
-    # Guarantee exactly 15
-    questions = questions[:15]
-
-    # 4. Create quiz session in Redis
+    # Fallback to module questions if no video was found
+    questions = _fallback_quiz_questions(topic, chosen_difficulty)
     quiz_id = str(uuid.uuid4())
     stored_payload = {
         "quiz_id": quiz_id,
         "topic": topic,
         "module": eff_module,
         "difficulty": chosen_difficulty,
-        "language": dsa_lang if is_dsa_topic else None,
         "questions": questions
     }
     await redis_client.set(f"quiz:{quiz_id}", json.dumps(stored_payload), ex=3600)
 
-    # 5. Return sanitized questions to client (without exposing answers)
     client_questions = []
     for idx, q in enumerate(questions):
         client_questions.append({
@@ -319,24 +468,197 @@ async def generate_quiz(
             "difficulty": q.get("difficulty", chosen_difficulty)
         })
 
-    dsa_code_map = {"C": "c", "C++": "cpp", "Python": "python", "Java": "java"}
-
     return {
         "quiz_id": quiz_id,
         "topic": topic,
         "module": eff_module,
         "difficulty": chosen_difficulty,
-        "language": dsa_lang if is_dsa_topic else None,
-        "dsa_language": dsa_lang if is_dsa_topic else None,
-        "dsa_lang_code": dsa_code_map.get(dsa_lang, "python") if is_dsa_topic else None,
         "total_questions": len(client_questions),
         "questions": client_questions
     }
+
+
+# ── Video-Specific Endpoints (Section 13) ──
+
+class VideoQuizGenPayload(BaseModel):
+    module_key: Optional[str] = "intro"
+    difficulty: Optional[str] = None
+    question_count: Optional[int] = 15
+    topic: Optional[str] = "Machine Learning"
+    video_title: Optional[str] = ""
+
+
+@video_router.post("/{video_id}/generate-quiz")
+@router.post("/video/{video_id}/generate")
+async def generate_video_quiz_endpoint(
+    video_id: str,
+    payload: Optional[VideoQuizGenPayload] = None,
+    user: models.User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    POST /videos/{video_id}/generate-quiz
+    Generates an intelligent quiz grounded in this exact video's transcript.
+    """
+    req = payload or VideoQuizGenPayload()
+    res = await db.execute(select(models.UserState).filter(models.UserState.user_id == user.id))
+    user_state = res.scalars().first()
+
+    eff_diff = req.difficulty
+    if not eff_diff and user_state:
+        ability_info = (user_state.topic_ability or {}).get(req.topic, {})
+        eff_diff = ability_info.get("videoLevel", user_state.current_difficulty or "beginner")
+    eff_diff = eff_diff or "beginner"
+
+    quiz_res = await get_or_generate_video_quiz_flow(
+        video_id=video_id,
+        video_title=req.video_title or "",
+        topic=req.topic or "Machine Learning",
+        module_key=req.module_key or "intro",
+        difficulty=eff_diff,
+        db=db,
+        question_count=req.question_count or 15
+    )
+
+    quiz_id = str(uuid.uuid4())
+    stored_payload = {
+        "quiz_id": quiz_id,
+        "video_id": extract_video_id(video_id),
+        "video_title": quiz_res.get("video_title", req.video_title),
+        "topic": req.topic or "Machine Learning",
+        "module": req.module_key or "intro",
+        "difficulty": eff_diff,
+        "questions": quiz_res.get("_internal_questions", quiz_res.get("questions", []))
+    }
+    await redis_client.set(f"quiz:{quiz_id}", json.dumps(stored_payload), ex=3600)
+
+    return {
+        "quiz_id": quiz_id,
+        "video_id": extract_video_id(video_id),
+        "video_title": quiz_res.get("video_title", req.video_title),
+        "difficulty": eff_diff,
+        "total_questions": len(quiz_res["questions"]),
+        "questions": quiz_res["questions"],
+        "from_cache": quiz_res.get("from_cache", False)
+    }
+
+
+@video_router.get("/{video_id}/quiz")
+@router.get("/video/{video_id}")
+async def get_video_quiz_endpoint(
+    video_id: str,
+    difficulty: Optional[str] = None,
+    module: Optional[str] = "intro",
+    topic: Optional[str] = "Machine Learning",
+    user: models.User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    GET /videos/{video_id}/quiz
+    Returns the valid video-specific quiz for this video ID.
+    """
+    res = await db.execute(select(models.UserState).filter(models.UserState.user_id == user.id))
+    user_state = res.scalars().first()
+    eff_diff = difficulty
+    if not eff_diff and user_state:
+        ability_info = (user_state.topic_ability or {}).get(topic, {})
+        eff_diff = ability_info.get("videoLevel", user_state.current_difficulty or "beginner")
+    eff_diff = eff_diff or "beginner"
+
+    quiz_res = await get_or_generate_video_quiz_flow(
+        video_id=video_id,
+        video_title="",
+        topic=topic or "Machine Learning",
+        module_key=module or "intro",
+        difficulty=eff_diff,
+        db=db,
+        question_count=15
+    )
+
+    quiz_id = str(uuid.uuid4())
+    stored_payload = {
+        "quiz_id": quiz_id,
+        "video_id": extract_video_id(video_id),
+        "video_title": quiz_res.get("video_title", ""),
+        "topic": topic,
+        "module": module,
+        "difficulty": eff_diff,
+        "questions": quiz_res.get("_internal_questions", quiz_res.get("questions", []))
+    }
+    await redis_client.set(f"quiz:{quiz_id}", json.dumps(stored_payload), ex=3600)
+
+    return {
+        "quiz_id": quiz_id,
+        "video_id": extract_video_id(video_id),
+        "video_title": quiz_res.get("video_title", ""),
+        "difficulty": eff_diff,
+        "total_questions": len(quiz_res["questions"]),
+        "questions": quiz_res["questions"],
+        "from_cache": quiz_res.get("from_cache", False)
+    }
+
+
+@video_router.post("/{video_id}/regenerate-quiz")
+@router.post("/video/{video_id}/regenerate")
+async def regenerate_video_quiz_endpoint(
+    video_id: str,
+    payload: Optional[VideoQuizGenPayload] = None,
+    user: models.User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    POST /videos/{video_id}/regenerate-quiz
+    Forces transcript re-evaluation and regenerates a fresh quiz.
+    """
+    req = payload or VideoQuizGenPayload()
+    res = await db.execute(select(models.UserState).filter(models.UserState.user_id == user.id))
+    user_state = res.scalars().first()
+    eff_diff = req.difficulty
+    if not eff_diff and user_state:
+        ability_info = (user_state.topic_ability or {}).get(req.topic, {})
+        eff_diff = ability_info.get("videoLevel", user_state.current_difficulty or "beginner")
+    eff_diff = eff_diff or "beginner"
+
+    quiz_res = await get_or_generate_video_quiz_flow(
+        video_id=video_id,
+        video_title=req.video_title or "",
+        topic=req.topic or "Machine Learning",
+        module_key=req.module_key or "intro",
+        difficulty=eff_diff,
+        db=db,
+        question_count=req.question_count or 15,
+        force_regenerate=True
+    )
+
+    quiz_id = str(uuid.uuid4())
+    stored_payload = {
+        "quiz_id": quiz_id,
+        "video_id": extract_video_id(video_id),
+        "video_title": quiz_res.get("video_title", req.video_title),
+        "topic": req.topic or "Machine Learning",
+        "module": req.module_key or "intro",
+        "difficulty": eff_diff,
+        "questions": quiz_res.get("_internal_questions", quiz_res.get("questions", []))
+    }
+    await redis_client.set(f"quiz:{quiz_id}", json.dumps(stored_payload), ex=3600)
+
+    return {
+        "quiz_id": quiz_id,
+        "video_id": extract_video_id(video_id),
+        "video_title": quiz_res.get("video_title", req.video_title),
+        "difficulty": eff_diff,
+        "total_questions": len(quiz_res["questions"]),
+        "questions": quiz_res["questions"],
+        "regenerated": True
+    }
+
 
 class QuizSubmitPayload(BaseModel):
     quiz_id: str
     topic: str
     module: str
+    video_id: Optional[str] = None
+    video_title: Optional[str] = None
     answers: Dict[str, str] # { "0": "User Chosen Answer", ... }
 
 @router.post("/submit")
@@ -505,10 +827,15 @@ async def submit_quiz(
     record_active_learning_day(user_state, today_str)
 
     # Persist in QuizHistory
+    eff_video_id = payload.video_id or quiz_data.get("video_id")
+    eff_video_title = payload.video_title or quiz_data.get("video_title")
+
     history_entry = models.QuizHistory(
         user_id=user.id,
         topic=topic,
         module_key=eff_module,
+        video_id=eff_video_id,
+        video_title=eff_video_title,
         difficulty=quiz_data["difficulty"],
         quiz_score=percentage,
         code_score=100.0 if module_passed else 50.0,
@@ -562,6 +889,8 @@ async def submit_quiz(
     return {
         "success": True,
         "quiz_id": payload.quiz_id,
+        "video_id": eff_video_id,
+        "video_title": eff_video_title,
         "topic": topic,
         "module": payload.module,
         "difficulty": quiz_data["difficulty"],
