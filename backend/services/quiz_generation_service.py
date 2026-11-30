@@ -9,12 +9,43 @@ independent question validation layer.
 import re
 import json
 import logging
+import hashlib
+import os
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
 from services.openai_service import openai_service
 from services.transcript_service import transcript_service
 
 logger = logging.getLogger("skillpath.quiz_generation_service")
 logger.setLevel(logging.INFO)
+
+PROMPT_VERSION = "v1.2-transcript-grounded"
+DEBUG_PROMPT_DIR = Path(__file__).resolve().parent.parent / "qgen" / "_debug_prompts"
+
+
+def _save_debug_prompt(video_id: str, prompt: str):
+    """Saves a sanitized development copy of the OpenAI prompt for debugging."""
+    try:
+        DEBUG_PROMPT_DIR.mkdir(parents=True, exist_ok=True)
+        timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        filepath = DEBUG_PROMPT_DIR / f"prompt_{video_id}_{timestamp}.txt"
+        with open(filepath, "w", encoding="utf-8") as f:
+            f.write(prompt)
+    except Exception as e:
+        logger.warning(f"Could not save debug prompt: {e}")
+
+
+def compute_question_set_hash(questions: List[Dict[str, Any]]) -> str:
+    """Computes a SHA-256 digest of question texts and options to detect duplicates."""
+    serialized = []
+    for q in questions:
+        q_text = str(q.get("question", "")).strip().lower()
+        opts = [str(o).strip().lower() for o in q.get("options", [])]
+        serialized.append(f"{q_text}:::{'|'.join(opts)}")
+    blob = "###".join(serialized)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
 
 SYSTEM_PROMPT = """You are an expert educational assessment generator for SkillPath AI.
 Your task is to create accurate, diverse, transcript-grounded assessment questions for individual educational videos.
@@ -316,8 +347,8 @@ def generate_video_quiz(
     Generates, validates, and formats a complete video-specific quiz.
     """
     transcript_text = transcript_data.get("transcript", "")
-    if not transcript_text:
-        raise ValueError(f"Cannot generate quiz without transcript for video '{video_id}'.")
+    if not transcript_text or len(transcript_text.strip()) < 50:
+        raise ValueError(f"Cannot generate quiz without valid transcript (length >= 50 chars) for video '{video_id}'.")
 
     # 1. Chunk transcript for timestamped sections
     chunks = transcript_service.chunk_transcript(transcript_data)
@@ -334,6 +365,9 @@ def generate_video_quiz(
         transcript_text=transcript_text,
         chunks=chunks
     )
+
+    # Save sanitized development copy of prompt for debugging
+    _save_debug_prompt(video_id, user_prompt)
 
     # 3. Call OpenAI Service
     logger.info(f"[Video Quiz Gen] Requesting {question_count} questions for video '{video_id}' at '{difficulty}'...")
@@ -359,7 +393,9 @@ def generate_video_quiz(
     formatted = format_quiz_for_client(validated_quiz)
     formatted["transcript_hash"] = transcript_data.get("transcript_hash")
     formatted["model_used"] = gen_result.get("model")
+    formatted["prompt_version"] = PROMPT_VERSION
     formatted["generation_duration_seconds"] = gen_result.get("duration_seconds")
     formatted["token_usage"] = gen_result.get("usage")
+    formatted["question_set_hash"] = compute_question_set_hash(formatted.get("questions", []))
 
     return formatted

@@ -70,58 +70,77 @@ export default function QuizView() {
     }
   };
 
-  const { activeQuiz: savedQuiz, setQuizSession, clearQuizSession } = useLearning();
+  const { activeQuiz: savedQuiz, getQuizForVideo, setQuizSession, clearQuizSession } = useLearning();
   const queryClient = useQueryClient();
+  const activeRequestIdRef = useRef(0);
 
   // 1. Fetch or Restore Video-Specific Quiz Data
   const fetchQuiz = async (forceRegenerate = false) => {
+    const requestId = ++activeRequestIdRef.current;
     const cleanCurrentVid = currentVideoId;
-    const cleanSavedVid = extractCleanVideoId(savedQuiz?.video_id || '');
 
-    // Strictly verify topic, module, AND matching video ID before restoring any in-memory session.
-    // Never reuse questions from another video or generic module quiz!
+    // A. Reset previously displayed quiz questions & timer immediately on video switch
+    stopTimer();
+    setQuizData(null);
+    setSelectedAnswers({});
+    setCurrentIndex(0);
+    setLoading(true);
+    setError('');
+    setGenerationStage(cleanCurrentVid ? 'Extracting YouTube video transcript...' : 'Generating adaptive questions...');
+
+    // B. Check video-specific cached session (strictly matching current cleanVideoId)
+    const existingVideoQuiz = (getQuizForVideo && cleanCurrentVid) ? getQuizForVideo(cleanCurrentVid) : null;
     if (
       !forceRegenerate &&
-      savedQuiz &&
-      savedQuiz.topic === currentTopic &&
-      savedQuiz.module === currentModule &&
-      cleanSavedVid &&
-      cleanCurrentVid &&
-      cleanSavedVid === cleanCurrentVid &&
-      savedQuiz.questions?.length
+      existingVideoQuiz &&
+      existingVideoQuiz.topic === currentTopic &&
+      existingVideoQuiz.module === currentModule &&
+      existingVideoQuiz.video_id === cleanCurrentVid &&
+      existingVideoQuiz.questions?.length
     ) {
-      setQuizData(savedQuiz);
-      setLoading(false);
+      if (requestId === activeRequestIdRef.current) {
+        setQuizData(existingVideoQuiz);
+        setLoading(false);
+      }
       return;
     }
 
-    setLoading(true);
-    setError('');
-    setGenerationStage(currentVideoId ? 'Extracting YouTube video transcript...' : 'Generating adaptive questions...');
-
     try {
       let data;
-      if (forceRegenerate && currentVideoId) {
+      if (forceRegenerate && cleanCurrentVid) {
         setGenerationStage('Regenerating transcript-grounded quiz...');
-        data = await api.regenerateVideoQuiz(currentVideoId, currentModule, null, currentTopic, currentVideoTitle);
+        data = await api.regenerateVideoQuiz(cleanCurrentVid, currentModule, null, currentTopic, currentVideoTitle);
       } else {
-        data = await api.generateQuiz(currentTopic, currentModule, null, currentVideoId, currentVideoTitle);
+        data = await api.generateQuiz(currentTopic, currentModule, null, cleanCurrentVid, currentVideoTitle);
+      }
+
+      // Ignore stale response if user switched videos while request was in-flight
+      if (requestId !== activeRequestIdRef.current) {
+        return;
+      }
+
+      const receivedVid = extractCleanVideoId(data?.video_id || cleanCurrentVid);
+      if (cleanCurrentVid && receivedVid && receivedVid !== cleanCurrentVid) {
+        throw new Error(`Quiz response video ID mismatch: expected ${cleanCurrentVid}, received ${receivedVid}`);
       }
 
       const quizPayload = {
         ...data,
         topic: currentTopic,
         module: currentModule,
-        video_id: data.video_id || currentVideoId,
+        video_id: cleanCurrentVid || receivedVid,
         video_title: data.video_title || currentVideoTitle || ''
       };
       setQuizData(quizPayload);
       setQuizSession(quizPayload);
     } catch (err) {
+      if (requestId !== activeRequestIdRef.current) return;
       console.error('Quiz generate error:', err);
-      setError(err.message || 'Could not load quiz. Complete required videos or check video availability.');
+      setError(err.message || 'Could not load quiz for this video.');
     } finally {
-      setLoading(false);
+      if (requestId === activeRequestIdRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -162,8 +181,8 @@ export default function QuizView() {
         activeQuiz.video_id || currentVideoId,
         activeQuiz.video_title || ''
       );
-      // Clean up active quiz session
-      clearQuizSession();
+      // Clean up active quiz session for this video
+      clearQuizSession(activeQuiz.video_id || currentVideoId);
       // Invalidate dashboard and learning caches so updated mastery shows instantly
       queryClient.invalidateQueries({ queryKey: ['dashboardSummary'] });
       queryClient.invalidateQueries({ queryKey: ['learningResume'] });

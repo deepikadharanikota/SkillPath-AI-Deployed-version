@@ -91,6 +91,10 @@ class VideoQuiz(Base):
     transcript_hash = Column(String, index=True, nullable=False)
     difficulty = Column(String, index=True, nullable=False)
     version = Column(Integer, default=1)
+    prompt_version = Column(String, default="v1.2-transcript-grounded", nullable=True)
+    model_version = Column(String, nullable=True)
+    question_count = Column(Integer, default=15, nullable=True)
+    cache_key = Column(String, index=True, nullable=True)
     questions = Column(JSON, nullable=False)         # Structured question bank
     created_at = Column(String, nullable=True)      # ISO timestamp
     updated_at = Column(String, nullable=True)      # ISO timestamp

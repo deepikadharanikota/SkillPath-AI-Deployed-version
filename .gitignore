@@ -104,6 +104,7 @@ redis_data/
 # Temporary test weight files (keep production weights dqn_weights.pkl)
 backend/test_*.pkl
 
-# Transcript cache
+# Transcript cache & debug prompt dumps
 backend/qgen/_cache/
 _cache/
+backend/qgen/_debug_prompts/

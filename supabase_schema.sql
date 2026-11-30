@@ -122,6 +122,10 @@ CREATE TABLE IF NOT EXISTS public.video_quizzes (
     transcript_hash VARCHAR NOT NULL,
     difficulty VARCHAR NOT NULL,
     version INTEGER DEFAULT 1,
+    prompt_version VARCHAR DEFAULT 'v1.2-transcript-grounded',
+    model_version VARCHAR,
+    question_count INTEGER DEFAULT 15,
+    cache_key VARCHAR,
     questions JSONB NOT NULL,
     created_at VARCHAR,
     updated_at VARCHAR
@@ -129,6 +133,7 @@ CREATE TABLE IF NOT EXISTS public.video_quizzes (
 
 CREATE INDEX IF NOT EXISTS ix_video_quizzes_lookup ON public.video_quizzes (video_id, transcript_hash, difficulty);
 CREATE INDEX IF NOT EXISTS ix_video_quizzes_video_id ON public.video_quizzes (video_id);
+CREATE INDEX IF NOT EXISTS ix_video_quizzes_cache_key ON public.video_quizzes (cache_key);
 
 ALTER TABLE public.quiz_history ADD COLUMN IF NOT EXISTS video_id VARCHAR;
 ALTER TABLE public.quiz_history ADD COLUMN IF NOT EXISTS video_title VARCHAR;

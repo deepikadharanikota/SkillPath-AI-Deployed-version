@@ -10,7 +10,7 @@ import json
 import uuid
 import random
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Dict, List, Optional
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Header
@@ -27,7 +27,12 @@ from roles_config import get_topic_syllabus, DSA_MODULE_KEYS, DSA_MODULE_ALIASES
 from skills_service import record_active_learning_day
 from services.openai_service import openai_service
 from services.transcript_service import transcript_service, extract_video_id, TranscriptUnavailableError
-from services.quiz_generation_service import generate_video_quiz, format_quiz_for_client
+from services.quiz_generation_service import (
+    generate_video_quiz,
+    format_quiz_for_client,
+    PROMPT_VERSION,
+    compute_question_set_hash
+)
 
 router = APIRouter()
 video_router = APIRouter()
@@ -220,6 +225,58 @@ def _fallback_quiz_questions(topic: str, difficulty: str) -> List[Dict]:
         })
     return questions
 
+def build_quiz_cache_key(
+    video_id: str,
+    transcript_hash: str,
+    difficulty: str,
+    model_version: str,
+    prompt_version: str = PROMPT_VERSION,
+    question_count: int = 15
+) -> str:
+    """Builds a safe, deterministic cache key distinguishing all configuration attributes."""
+    clean_id = extract_video_id(video_id)
+    thash = (transcript_hash or "")[:16]
+    return f"vquiz:{clean_id}:{thash}:{difficulty}:{model_version}:{prompt_version}:q{question_count}"
+
+
+def log_quiz_diagnostic(
+    user_id: Any,
+    module_key: str,
+    video_id: str,
+    video_title: str,
+    transcript_char_count: int,
+    transcript_hash: str,
+    transcript_preview: str,
+    model_name: str,
+    prompt_version: str,
+    cache_key: str,
+    from_cache: bool,
+    db_record_id: Any,
+    question_count: int,
+    question_set_hash: str
+):
+    """Logs standardized diagnostic audit event for every quiz generation or retrieval."""
+    is_dev = os.getenv("ENVIRONMENT", "development").lower() in ("development", "dev", "local", "test")
+    log_data = {
+        "event": "QUIZ_GENERATION_DIAGNOSTIC",
+        "user_id_safe": f"user_{user_id}",
+        "module_key": module_key,
+        "video_id": video_id,
+        "video_title": video_title,
+        "transcript_char_count": transcript_char_count,
+        "transcript_sha256": transcript_hash,
+        "transcript_first_300": transcript_preview[:300] if is_dev else "[REDACTED_PROD]",
+        "openai_model": model_name,
+        "prompt_version": prompt_version,
+        "quiz_cache_key": cache_key,
+        "retrieved_from_cache": from_cache,
+        "db_record_id": db_record_id,
+        "question_count": question_count,
+        "question_set_hash": question_set_hash
+    }
+    logging.info(f"[DIAGNOSTIC] {json.dumps(log_data)}")
+
+
 async def get_or_generate_video_quiz_flow(
     video_id: str,
     video_title: str,
@@ -227,55 +284,28 @@ async def get_or_generate_video_quiz_flow(
     module_key: str,
     difficulty: str,
     db: AsyncSession,
+    user_id: Any = "anonymous",
     question_count: int = 15,
     force_regenerate: bool = False
 ) -> Dict[str, Any]:
     """
-    Core pipeline:
-    1. Extracts/cleans YouTube transcript for video_id.
-    2. Hashes transcript (SHA-256).
-    3. Reuses cached quiz from video_quizzes table if matching (video_id, transcript_hash, difficulty).
-    4. Generates new transcript-grounded quiz with OpenAI if cache missing or invalidated.
-    5. Validates question quality, distractors, and excerpts.
-    6. Saves question bank in video_quizzes table and stores session in Redis.
+    Bulletproof video-specific quiz generation & caching pipeline:
+    1. Extracts and validates clean YouTube video ID.
+    2. Fetches exact transcript and computes SHA-256 hash FIRST.
+    3. Builds safe multi-attribute cache key (video_id + transcript_hash + difficulty + model + prompt + count).
+    4. Reuses cached quiz from Redis or video_quizzes table ONLY when exact attributes match.
+    5. On cache miss or transcript update, invokes OpenAI with ground-truth transcript.
+    6. Stores newly generated questions with all metadata in Supabase PostgreSQL & Redis.
+    7. Emits structured diagnostic log without leaking credentials.
     """
     clean_vid = extract_video_id(video_id)
-
-    # Resolve video title if missing
-    if not video_title:
-        topic_vids = VIDEO_DB.get(topic, {}).get(difficulty, {}).get(module_key, [])
-        for v in topic_vids:
-            if v.get("url") and clean_vid in v.get("url"):
-                video_title = v.get("title", "")
-                break
-        if not video_title:
-            video_title = f"{topic} ({module_key.capitalize()}) - Video {clean_vid}"
-
-    # 1. Check database cache if not forced
-    if not force_regenerate:
-        stmt = (
-            select(models.VideoQuiz)
-            .filter(
-                models.VideoQuiz.video_id == clean_vid,
-                models.VideoQuiz.difficulty == difficulty
-            )
-            .order_by(models.VideoQuiz.id.desc())
+    if not clean_vid:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid YouTube video ID or URL: '{video_id}'"
         )
-        res = await db.execute(stmt)
-        cached = res.scalars().first()
-        if cached and cached.questions:
-            logging.info(f"[Video Quiz DB Cache] Hit for video '{clean_vid}' at difficulty '{difficulty}'")
-            formatted = format_quiz_for_client({
-                "video_id": clean_vid,
-                "video_title": cached.video_title or video_title,
-                "difficulty": difficulty,
-                "questions": cached.questions
-            })
-            formatted["transcript_hash"] = cached.transcript_hash
-            formatted["from_cache"] = True
-            return formatted
 
-    # 2. Extract transcript & compute hash
+    # 1. Extract transcript & compute hash FIRST
     try:
         transcript_data = transcript_service.fetch_video_transcript(
             clean_vid,
@@ -290,38 +320,123 @@ async def get_or_generate_video_quiz_flow(
             detail=f"Failed to extract transcript for video '{clean_vid}': {e}"
         )
 
+    transcript_text = transcript_data.get("transcript", "")
     transcript_hash = transcript_data.get("transcript_hash", "")
+    transcript_char_count = len(transcript_text)
 
-    # 3. Check again with transcript_hash
+    # 2. Resolve video title if missing
+    eff_title = video_title or transcript_data.get("video_title", "")
+    if not eff_title:
+        topic_vids = VIDEO_DB.get(topic, {}).get(difficulty, {}).get(module_key, [])
+        for v in topic_vids:
+            if v.get("url") and clean_vid in v.get("url"):
+                eff_title = v.get("title", "")
+                break
+    if not eff_title:
+        eff_title = f"{topic} ({module_key.capitalize()}) - Video {clean_vid}"
+
+    model_name = openai_service.model_name
+    prompt_version = PROMPT_VERSION
+
+    # 3. Construct deterministic multi-attribute cache key
+    cache_key = build_quiz_cache_key(
+        video_id=clean_vid,
+        transcript_hash=transcript_hash,
+        difficulty=difficulty,
+        model_version=model_name,
+        prompt_version=prompt_version,
+        question_count=question_count
+    )
+
+    # 4. Check Redis cache first (unless force_regenerate)
+    if not force_regenerate:
+        try:
+            redis_cached = await redis_client.get(cache_key)
+            if redis_cached:
+                cached_data = json.loads(redis_cached)
+                if cached_data.get("video_id") == clean_vid and cached_data.get("questions"):
+                    q_set_hash = compute_question_set_hash(cached_data.get("questions", []))
+                    log_quiz_diagnostic(
+                        user_id=user_id,
+                        module_key=module_key,
+                        video_id=clean_vid,
+                        video_title=eff_title,
+                        transcript_char_count=transcript_char_count,
+                        transcript_hash=transcript_hash,
+                        transcript_preview=transcript_text[:300],
+                        model_name=model_name,
+                        prompt_version=prompt_version,
+                        cache_key=cache_key,
+                        from_cache=True,
+                        db_record_id="redis_hit",
+                        question_count=len(cached_data.get("questions", [])),
+                        question_set_hash=q_set_hash
+                    )
+                    cached_data["from_cache"] = True
+                    return cached_data
+        except Exception as redis_err:
+            logging.warning(f"Redis cache lookup error: {redis_err}")
+
+    # 5. Check Database cache (filtering strictly by video_id, transcript_hash, difficulty, question_count)
     if not force_regenerate:
         stmt = (
             select(models.VideoQuiz)
             .filter(
                 models.VideoQuiz.video_id == clean_vid,
                 models.VideoQuiz.transcript_hash == transcript_hash,
-                models.VideoQuiz.difficulty == difficulty
+                models.VideoQuiz.difficulty == difficulty,
+                models.VideoQuiz.question_count == question_count
             )
             .order_by(models.VideoQuiz.id.desc())
         )
         res = await db.execute(stmt)
-        cached_by_hash = res.scalars().first()
-        if cached_by_hash and cached_by_hash.questions:
-            logging.info(f"[Video Quiz DB Cache] Hash match for video '{clean_vid}'")
+        cached = res.scalars().first()
+
+        if cached and cached.questions and cached.video_id == clean_vid:
             formatted = format_quiz_for_client({
                 "video_id": clean_vid,
-                "video_title": cached_by_hash.video_title or video_title,
+                "video_title": cached.video_title or eff_title,
                 "difficulty": difficulty,
-                "questions": cached_by_hash.questions
+                "questions": cached.questions
             })
             formatted["transcript_hash"] = transcript_hash
             formatted["from_cache"] = True
+            formatted["db_record_id"] = cached.id
+            formatted["cache_key"] = cache_key
+            formatted["prompt_version"] = cached.prompt_version or prompt_version
+            formatted["model_used"] = cached.model_version or model_name
+
+            q_set_hash = compute_question_set_hash(formatted.get("questions", []))
+            log_quiz_diagnostic(
+                user_id=user_id,
+                module_key=module_key,
+                video_id=clean_vid,
+                video_title=eff_title,
+                transcript_char_count=transcript_char_count,
+                transcript_hash=transcript_hash,
+                transcript_preview=transcript_text[:300],
+                model_name=model_name,
+                prompt_version=prompt_version,
+                cache_key=cache_key,
+                from_cache=True,
+                db_record_id=cached.id,
+                question_count=len(formatted.get("questions", [])),
+                question_set_hash=q_set_hash
+            )
+
+            # Warm Redis
+            try:
+                await redis_client.set(cache_key, json.dumps(formatted), ex=86400 * 7)
+            except Exception:
+                pass
+
             return formatted
 
-    # 4. Generate transcript-grounded quiz using OpenAI
+    # 6. CACHE MISS: Generate fresh video-specific quiz with OpenAI
     try:
         gen_quiz = generate_video_quiz(
             video_id=clean_vid,
-            video_title=video_title,
+            video_title=eff_title,
             module_key=module_key,
             transcript_data=transcript_data,
             difficulty=difficulty,
@@ -336,22 +451,58 @@ async def get_or_generate_video_quiz_flow(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to generate quiz: {e}")
 
-    # 5. Save in video_quizzes table
-    now_iso = datetime.utcnow().isoformat()
+    # 7. Store in Supabase PostgreSQL (video_quizzes table)
+    now_iso = datetime.now(timezone.utc).isoformat()
     db_quiz = models.VideoQuiz(
         video_id=clean_vid,
-        video_title=video_title,
+        video_title=eff_title,
         module_key=module_key,
         topic=topic,
         transcript_hash=transcript_hash,
         difficulty=difficulty,
         version=1,
+        prompt_version=prompt_version,
+        model_version=model_name,
+        question_count=question_count,
+        cache_key=cache_key,
         questions=gen_quiz["_internal_questions"],
         created_at=now_iso,
         updated_at=now_iso
     )
     db.add(db_quiz)
     await db.commit()
+    await db.refresh(db_quiz)
+
+    gen_quiz["db_record_id"] = db_quiz.id
+    gen_quiz["cache_key"] = cache_key
+    gen_quiz["from_cache"] = False
+    gen_quiz["prompt_version"] = prompt_version
+    gen_quiz["model_used"] = model_name
+
+    # 8. Store in Redis cache
+    try:
+        await redis_client.set(cache_key, json.dumps(gen_quiz), ex=86400 * 7)
+    except Exception as e:
+        logging.warning(f"Failed to cache generated quiz in Redis: {e}")
+
+    # 9. Log Diagnostic output
+    q_set_hash = compute_question_set_hash(gen_quiz.get("questions", []))
+    log_quiz_diagnostic(
+        user_id=user_id,
+        module_key=module_key,
+        video_id=clean_vid,
+        video_title=eff_title,
+        transcript_char_count=transcript_char_count,
+        transcript_hash=transcript_hash,
+        transcript_preview=transcript_text[:300],
+        model_name=model_name,
+        prompt_version=prompt_version,
+        cache_key=cache_key,
+        from_cache=False,
+        db_record_id=db_quiz.id,
+        question_count=len(gen_quiz.get("questions", [])),
+        question_set_hash=q_set_hash
+    )
 
     return gen_quiz
 
@@ -423,6 +574,7 @@ async def generate_quiz(
             module_key=eff_module,
             difficulty=chosen_difficulty,
             db=db,
+            user_id=user.id,
             question_count=15
         )
 
@@ -434,6 +586,8 @@ async def generate_quiz(
             "topic": topic,
             "module": eff_module,
             "difficulty": chosen_difficulty,
+            "cache_key": quiz_res.get("cache_key"),
+            "transcript_hash": quiz_res.get("transcript_hash"),
             "questions": quiz_res.get("_internal_questions", quiz_res.get("questions", []))
         }
         await redis_client.set(f"quiz:{quiz_id}", json.dumps(stored_payload), ex=3600)
@@ -447,7 +601,9 @@ async def generate_quiz(
             "difficulty": chosen_difficulty,
             "total_questions": len(quiz_res["questions"]),
             "questions": quiz_res["questions"],
-            "from_cache": quiz_res.get("from_cache", False)
+            "from_cache": quiz_res.get("from_cache", False),
+            "cache_key": quiz_res.get("cache_key"),
+            "transcript_hash": quiz_res.get("transcript_hash")
         }
 
     # Fallback to module questions if no video was found
@@ -520,6 +676,7 @@ async def generate_video_quiz_endpoint(
         module_key=req.module_key or "intro",
         difficulty=eff_diff,
         db=db,
+        user_id=user.id,
         question_count=req.question_count or 15
     )
 
@@ -531,6 +688,8 @@ async def generate_video_quiz_endpoint(
         "topic": req.topic or "Machine Learning",
         "module": req.module_key or "intro",
         "difficulty": eff_diff,
+        "cache_key": quiz_res.get("cache_key"),
+        "transcript_hash": quiz_res.get("transcript_hash"),
         "questions": quiz_res.get("_internal_questions", quiz_res.get("questions", []))
     }
     await redis_client.set(f"quiz:{quiz_id}", json.dumps(stored_payload), ex=3600)
@@ -542,7 +701,9 @@ async def generate_video_quiz_endpoint(
         "difficulty": eff_diff,
         "total_questions": len(quiz_res["questions"]),
         "questions": quiz_res["questions"],
-        "from_cache": quiz_res.get("from_cache", False)
+        "from_cache": quiz_res.get("from_cache", False),
+        "cache_key": quiz_res.get("cache_key"),
+        "transcript_hash": quiz_res.get("transcript_hash")
     }
 
 
@@ -575,6 +736,7 @@ async def get_video_quiz_endpoint(
         module_key=module or "intro",
         difficulty=eff_diff,
         db=db,
+        user_id=user.id,
         question_count=15
     )
 
@@ -586,6 +748,8 @@ async def get_video_quiz_endpoint(
         "topic": topic,
         "module": module,
         "difficulty": eff_diff,
+        "cache_key": quiz_res.get("cache_key"),
+        "transcript_hash": quiz_res.get("transcript_hash"),
         "questions": quiz_res.get("_internal_questions", quiz_res.get("questions", []))
     }
     await redis_client.set(f"quiz:{quiz_id}", json.dumps(stored_payload), ex=3600)
@@ -597,7 +761,9 @@ async def get_video_quiz_endpoint(
         "difficulty": eff_diff,
         "total_questions": len(quiz_res["questions"]),
         "questions": quiz_res["questions"],
-        "from_cache": quiz_res.get("from_cache", False)
+        "from_cache": quiz_res.get("from_cache", False),
+        "cache_key": quiz_res.get("cache_key"),
+        "transcript_hash": quiz_res.get("transcript_hash")
     }
 
 
@@ -629,6 +795,7 @@ async def regenerate_video_quiz_endpoint(
         module_key=req.module_key or "intro",
         difficulty=eff_diff,
         db=db,
+        user_id=user.id,
         question_count=req.question_count or 15,
         force_regenerate=True
     )
@@ -641,6 +808,8 @@ async def regenerate_video_quiz_endpoint(
         "topic": req.topic or "Machine Learning",
         "module": req.module_key or "intro",
         "difficulty": eff_diff,
+        "cache_key": quiz_res.get("cache_key"),
+        "transcript_hash": quiz_res.get("transcript_hash"),
         "questions": quiz_res.get("_internal_questions", quiz_res.get("questions", []))
     }
     await redis_client.set(f"quiz:{quiz_id}", json.dumps(stored_payload), ex=3600)
@@ -652,7 +821,9 @@ async def regenerate_video_quiz_endpoint(
         "difficulty": eff_diff,
         "total_questions": len(quiz_res["questions"]),
         "questions": quiz_res["questions"],
-        "regenerated": True
+        "regenerated": True,
+        "cache_key": quiz_res.get("cache_key"),
+        "transcript_hash": quiz_res.get("transcript_hash")
     }
 
 
