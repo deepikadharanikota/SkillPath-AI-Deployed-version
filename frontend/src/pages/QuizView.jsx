@@ -328,12 +328,17 @@ export default function QuizView() {
   }
 
   if (error && !quizData) {
+    const isNotFound = error === 'Not Found' || String(error).toLowerCase().includes('not found');
+    const displayError = isNotFound
+      ? 'The backend quiz service is updating or initializing. Please click "Retry Quiz Generation" below to retry, or check that the latest backend deployment is complete on Render.'
+      : error;
+
     return (
       <div className="glass-card" style={{ maxWidth: '640px', margin: '3rem auto', padding: '2.5rem', textAlign: 'center' }}>
         <AlertCircle size={48} color="#f43f5e" style={{ margin: '0 auto 1rem' }} />
         <h2 style={{ fontSize: '1.4rem', marginBottom: '8px' }}>Quiz Generation Failed</h2>
         <p style={{ color: 'var(--text-muted)', marginBottom: '1.75rem', lineHeight: '1.5', fontSize: '0.95rem' }}>
-          {error}
+          {displayError}
         </p>
         <div style={{ display: 'flex', gap: '12px', justifyContent: 'center', flexWrap: 'wrap' }}>
           <button

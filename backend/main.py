@@ -166,7 +166,7 @@ async def health_check():
     
     return {
         "status": "ok",
-        "version": "1.0.2",
+        "version": "1.0.3",
         "database": db_status,
         "database_error": db_error
     }

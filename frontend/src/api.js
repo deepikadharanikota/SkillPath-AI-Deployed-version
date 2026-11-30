@@ -109,11 +109,12 @@ export const api = {
   navigateTopic: (topic, module = "intro") => request("/learning/navigate", { method: "POST", body: { topic, module } }),
 
   // ── Quiz ──
-  generateQuiz: (topic, module, difficulty, video_id = null, video_title = null) => {
+  generateQuiz: (topic, module, difficulty, video_id = null, video_title = null, force = false) => {
     let url = `/quiz/generate?topic=${encodeURIComponent(topic)}&module=${encodeURIComponent(module)}`;
     if (difficulty) url += `&difficulty=${encodeURIComponent(difficulty)}`;
     if (video_id) url += `&video_id=${encodeURIComponent(video_id)}`;
     if (video_title) url += `&video_title=${encodeURIComponent(video_title)}`;
+    if (force) url += `&force=true`;
     return request(url);
   },
   getVideoQuiz: (video_id, difficulty = null, module = "intro", topic = "Machine Learning") => {
@@ -126,11 +127,23 @@ export const api = {
       method: "POST",
       body: { module_key, difficulty, question_count, topic, video_title },
     }),
-  regenerateVideoQuiz: (video_id, module_key = "intro", difficulty = null, topic = "Machine Learning", video_title = "") =>
-    request(`/videos/${encodeURIComponent(video_id)}/regenerate-quiz`, {
-      method: "POST",
-      body: { module_key, difficulty, topic, video_title },
-    }),
+  regenerateVideoQuiz: async (video_id, module_key = "intro", difficulty = null, topic = "Machine Learning", video_title = "") => {
+    try {
+      return await request(`/videos/${encodeURIComponent(video_id)}/regenerate-quiz`, {
+        method: "POST",
+        body: { module_key, difficulty, topic, video_title },
+      });
+    } catch (err) {
+      if (err.status === 404 || err.message?.includes("Not Found")) {
+        let url = `/quiz/generate?topic=${encodeURIComponent(topic)}&module=${encodeURIComponent(module_key)}&force=true`;
+        if (difficulty) url += `&difficulty=${encodeURIComponent(difficulty)}`;
+        if (video_id) url += `&video_id=${encodeURIComponent(video_id)}`;
+        if (video_title) url += `&video_title=${encodeURIComponent(video_title)}`;
+        return await request(url);
+      }
+      throw err;
+    }
+  },
   submitQuiz: (quiz_id, topic, module, answers, video_id = null, video_title = null) =>
     request("/quiz/submit", {
       method: "POST",

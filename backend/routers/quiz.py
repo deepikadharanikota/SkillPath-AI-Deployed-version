@@ -514,6 +514,7 @@ async def generate_quiz(
     difficulty: Optional[str] = None,
     video_id: Optional[str] = None,
     video_title: Optional[str] = None,
+    force: bool = False,
     user: models.User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
@@ -575,7 +576,8 @@ async def generate_quiz(
             difficulty=chosen_difficulty,
             db=db,
             user_id=user.id,
-            question_count=15
+            question_count=15,
+            force_regenerate=force
         )
 
         quiz_id = str(uuid.uuid4())
@@ -649,6 +651,8 @@ class VideoQuizGenPayload(BaseModel):
 
 @video_router.post("/{video_id}/generate-quiz")
 @router.post("/video/{video_id}/generate")
+@router.post("/videos/{video_id}/generate-quiz")
+@router.post("/{video_id}/generate-quiz")
 async def generate_video_quiz_endpoint(
     video_id: str,
     payload: Optional[VideoQuizGenPayload] = None,
@@ -709,6 +713,8 @@ async def generate_video_quiz_endpoint(
 
 @video_router.get("/{video_id}/quiz")
 @router.get("/video/{video_id}")
+@router.get("/videos/{video_id}/quiz")
+@router.get("/{video_id}/quiz")
 async def get_video_quiz_endpoint(
     video_id: str,
     difficulty: Optional[str] = None,
@@ -769,6 +775,8 @@ async def get_video_quiz_endpoint(
 
 @video_router.post("/{video_id}/regenerate-quiz")
 @router.post("/video/{video_id}/regenerate")
+@router.post("/videos/{video_id}/regenerate-quiz")
+@router.post("/{video_id}/regenerate-quiz")
 async def regenerate_video_quiz_endpoint(
     video_id: str,
     payload: Optional[VideoQuizGenPayload] = None,
