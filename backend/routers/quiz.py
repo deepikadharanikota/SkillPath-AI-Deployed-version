@@ -388,7 +388,10 @@ async def generate_quiz(
 
     avail_vids = VIDEO_DB.get(topic, {}).get(chosen_difficulty, {}).get(eff_module, [])
     if not target_vid_id:
-        if avail_vids:
+        if user_state and user_state.last_video_id and (user_state.current_topic == topic):
+            target_vid_id = user_state.last_video_id
+            target_vid_title = getattr(user_state, "last_video_title", "") or ""
+        elif avail_vids:
             target_vid_id = avail_vids[0].get("url") or avail_vids[0].get("id")
             target_vid_title = avail_vids[0].get("title", "")
 

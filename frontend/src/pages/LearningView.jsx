@@ -316,6 +316,25 @@ export default function LearningView() {
     }
   };
 
+  const extractYoutubeCleanId = (vid) => {
+    if (!vid) return '';
+    if (typeof vid === 'object') {
+      if (vid.video_id) return vid.video_id;
+      vid = vid.id || vid.url || '';
+    }
+    const str = String(vid).trim();
+    const match = str.match(/(?:youtube\.com\/(?:[^\/\n\s]+\/\S+\/|(?:v|e(?:mbed)?)\/|\S*?[?&]v=)|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
+    return match ? match[1] : str;
+  };
+
+  const navigateToVideoQuiz = (videoObj) => {
+    const targetVideo = videoObj || activeVideo || (currentModuleVideos && currentModuleVideos[0]);
+    const vidId = extractYoutubeCleanId(targetVideo);
+    const title = targetVideo?.title || '';
+    const vidParam = vidId ? `&video=${encodeURIComponent(vidId)}&title=${encodeURIComponent(title)}` : '';
+    navigate(`/quiz/${encodeURIComponent(currentTopic)}?module=${encodeURIComponent(effectiveModule)}${vidParam}`);
+  };
+
   const handleMarkVideoCompleted = async (video) => {
     const videoId = video.id || video.url;
     setCompletingVideoId(videoId);
@@ -820,10 +839,7 @@ export default function LearningView() {
 
                   {/* Video-Specific Quiz Button */}
                   <button
-                    onClick={() => {
-                      const vidId = activeVideo.id || activeVideo.url;
-                      navigate(`/quiz/${encodeURIComponent(currentTopic)}?module=${encodeURIComponent(effectiveModule)}&video=${encodeURIComponent(vidId)}`);
-                    }}
+                    onClick={() => navigateToVideoQuiz(activeVideo)}
                     className="btn-emerald"
                     style={{ padding: '10px 18px', fontSize: '0.9rem', display: 'flex', alignItems: 'center', gap: '6px' }}
                     title="Take video-specific quiz generated from this video's transcript"
@@ -873,10 +889,7 @@ export default function LearningView() {
                   </button>
                 ) : isUnlocked ? (
                   <button
-                    onClick={() => {
-                      const vidParam = (activeVideo?.id || activeVideo?.url) ? `&video=${encodeURIComponent(activeVideo.id || activeVideo.url)}` : '';
-                      navigate(`/quiz/${encodeURIComponent(currentTopic)}?module=${encodeURIComponent(effectiveModule)}${vidParam}`);
-                    }}
+                    onClick={() => navigateToVideoQuiz(activeVideo)}
                     className="btn-emerald"
                     style={{ padding: '8px 18px', fontSize: '0.86rem' }}
                   >
@@ -934,10 +947,7 @@ export default function LearningView() {
               {/* Take Quiz Button */}
               {isUnlocked ? (
                 <button
-                  onClick={() => {
-                    const vidParam = (activeVideo?.id || activeVideo?.url) ? `&video=${encodeURIComponent(activeVideo.id || activeVideo.url)}` : '';
-                    navigate(`/quiz/${encodeURIComponent(currentTopic)}?module=${encodeURIComponent(effectiveModule)}${vidParam}`);
-                  }}
+                  onClick={() => navigateToVideoQuiz(activeVideo)}
                   className="btn-emerald"
                   style={{ padding: '14px 28px', fontSize: '1rem', fontWeight: '700' }}
                 >
@@ -1075,8 +1085,7 @@ export default function LearningView() {
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          const vidId = video.id || video.url;
-                          navigate(`/quiz/${encodeURIComponent(currentTopic)}?module=${encodeURIComponent(effectiveModule)}&video=${encodeURIComponent(vidId)}`);
+                          navigateToVideoQuiz(video);
                         }}
                         style={{
                           padding: '4px 10px',

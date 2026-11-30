@@ -17,6 +17,13 @@ import { useQueryClient } from '@tanstack/react-query';
 
 const QUESTION_TIME_LIMIT = 30; // Strictly 30 seconds per question
 
+const extractCleanVideoId = (raw) => {
+  if (!raw) return '';
+  const str = String(raw).trim();
+  const match = str.match(/(?:youtube\.com\/(?:[^\/\n\s]+\/\S+\/|(?:v|e(?:mbed)?)\/|\S*?[?&]v=)|youtu\.be\/)([a-zA-Z0-9_-]{11})/);
+  return match ? match[1] : str;
+};
+
 export default function QuizView() {
   const { topicId } = useParams();
   const [searchParams] = useSearchParams();
@@ -24,7 +31,8 @@ export default function QuizView() {
 
   const currentTopic = decodeURIComponent(topicId || 'Machine Learning');
   const currentModule = searchParams.get('module') || 'intro';
-  const currentVideoId = searchParams.get('video') || '';
+  const currentVideoId = extractCleanVideoId(searchParams.get('video') || '');
+  const currentVideoTitle = searchParams.get('title') || '';
 
   const [quizData, setQuizData] = useState(null);
   const [currentIndex, setCurrentIndex] = useState(0);
@@ -67,8 +75,21 @@ export default function QuizView() {
 
   // 1. Fetch or Restore Video-Specific Quiz Data
   const fetchQuiz = async (forceRegenerate = false) => {
-    // Check if active quiz session already exists for this exact topic, module, and video
-    if (!forceRegenerate && savedQuiz && savedQuiz.topic === currentTopic && savedQuiz.module === currentModule && (!currentVideoId || savedQuiz.video_id === currentVideoId) && savedQuiz.questions?.length) {
+    const cleanCurrentVid = currentVideoId;
+    const cleanSavedVid = extractCleanVideoId(savedQuiz?.video_id || '');
+
+    // Strictly verify topic, module, AND matching video ID before restoring any in-memory session.
+    // Never reuse questions from another video or generic module quiz!
+    if (
+      !forceRegenerate &&
+      savedQuiz &&
+      savedQuiz.topic === currentTopic &&
+      savedQuiz.module === currentModule &&
+      cleanSavedVid &&
+      cleanCurrentVid &&
+      cleanSavedVid === cleanCurrentVid &&
+      savedQuiz.questions?.length
+    ) {
       setQuizData(savedQuiz);
       setLoading(false);
       return;
@@ -82,9 +103,9 @@ export default function QuizView() {
       let data;
       if (forceRegenerate && currentVideoId) {
         setGenerationStage('Regenerating transcript-grounded quiz...');
-        data = await api.regenerateVideoQuiz(currentVideoId, currentModule, null, currentTopic);
+        data = await api.regenerateVideoQuiz(currentVideoId, currentModule, null, currentTopic, currentVideoTitle);
       } else {
-        data = await api.generateQuiz(currentTopic, currentModule, null, currentVideoId);
+        data = await api.generateQuiz(currentTopic, currentModule, null, currentVideoId, currentVideoTitle);
       }
 
       const quizPayload = {
@@ -92,7 +113,7 @@ export default function QuizView() {
         topic: currentTopic,
         module: currentModule,
         video_id: data.video_id || currentVideoId,
-        video_title: data.video_title || ''
+        video_title: data.video_title || currentVideoTitle || ''
       };
       setQuizData(quizPayload);
       setQuizSession(quizPayload);
