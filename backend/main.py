@@ -36,6 +36,8 @@ async def lifespan(app: FastAPI):
                 "ALTER TABLE quiz_history ADD COLUMN IF NOT EXISTS percentage FLOAT DEFAULT 0.0;",
                 "ALTER TABLE quiz_history ADD COLUMN IF NOT EXISTS unanswered INTEGER DEFAULT 0;",
                 "ALTER TABLE quiz_history ADD COLUMN IF NOT EXISTS completed_at VARCHAR;",
+                "ALTER TABLE quiz_history ADD COLUMN IF NOT EXISTS transcript_hash VARCHAR;",
+                "ALTER TABLE quiz_history ADD COLUMN IF NOT EXISTS response_time_seconds FLOAT;",
                 "ALTER TABLE user_states ADD COLUMN IF NOT EXISTS dsa_language VARCHAR DEFAULT 'Python';",
                 "ALTER TABLE user_states ADD COLUMN IF NOT EXISTS initial_performance_category VARCHAR;",
                 "ALTER TABLE user_states ADD COLUMN IF NOT EXISTS current_ability FLOAT DEFAULT 0.5;",
@@ -63,6 +65,31 @@ async def lifespan(app: FastAPI):
                 "ALTER TABLE video_quizzes ADD COLUMN IF NOT EXISTS question_count INTEGER DEFAULT 15;",
                 "ALTER TABLE video_quizzes ADD COLUMN IF NOT EXISTS cache_key VARCHAR;",
                 "CREATE INDEX IF NOT EXISTS ix_video_quizzes_cache_key ON video_quizzes (cache_key);",
+                "WITH ranked AS ("
+                "   SELECT id, video_id, transcript_hash, "
+                "          ROW_NUMBER() OVER (PARTITION BY video_id, transcript_hash ORDER BY id DESC) AS row_num "
+                "   FROM video_quizzes"
+                "), per_difficulty AS ("
+                "   SELECT DISTINCT ON (video_id, transcript_hash, difficulty) "
+                "          video_id, transcript_hash, difficulty, questions, id "
+                "   FROM video_quizzes "
+                "   ORDER BY video_id, transcript_hash, difficulty, id DESC"
+                "), variants AS ("
+                "   SELECT video_id, transcript_hash, json_object_agg(difficulty, questions) AS questions_by_difficulty "
+                "   FROM per_difficulty GROUP BY video_id, transcript_hash"
+                ") "
+                "UPDATE video_quizzes AS q "
+                "SET questions = json_build_object('variants', variants.questions_by_difficulty) "
+                "FROM ranked JOIN variants USING (video_id, transcript_hash) "
+                "WHERE q.id = ranked.id AND ranked.row_num = 1 "
+                "  AND (SELECT COUNT(*) FROM ranked r "
+                "       WHERE r.video_id = q.video_id AND r.transcript_hash = q.transcript_hash) > 1;",
+                "DELETE FROM video_quizzes AS older USING video_quizzes AS newer "
+                "WHERE older.video_id = newer.video_id "
+                "  AND older.transcript_hash = newer.transcript_hash "
+                "  AND older.id < newer.id;",
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_video_quizzes_video_transcript "
+                "ON video_quizzes (video_id, transcript_hash);",
                 "CREATE INDEX IF NOT EXISTS ix_quiz_history_video_id ON quiz_history (video_id);",
                 "CREATE INDEX IF NOT EXISTS ix_users_supabase_id ON users (supabase_id);",
                 "CREATE INDEX IF NOT EXISTS ix_quiz_history_user_id ON quiz_history (user_id);",

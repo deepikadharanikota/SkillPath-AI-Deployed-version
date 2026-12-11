@@ -16,6 +16,11 @@ import { useLearning } from '../context/LearningContext';
 import { useQueryClient } from '@tanstack/react-query';
 
 const QUESTION_TIME_LIMIT = 30; // Strictly 30 seconds per question
+const difficultyLabel = (difficulty) => ({
+  beginner: 'Easy',
+  intermediate: 'Medium',
+  advanced: 'Hard'
+}[difficulty] || difficulty);
 
 const extractCleanVideoId = (raw) => {
   if (!raw) return '';
@@ -56,6 +61,8 @@ export default function QuizView() {
   const currentIndexRef = useRef(0);
   const quizDataRef = useRef(null);
   const isTransitioningRef = useRef(false);
+  const questionStartedAtRef = useRef(Date.now());
+  const questionTimesRef = useRef({});
 
   answersRef.current = selectedAnswers;
   currentIndexRef.current = currentIndex;
@@ -70,7 +77,16 @@ export default function QuizView() {
     }
   };
 
-  const { activeQuiz: savedQuiz, getQuizForVideo, setQuizSession, clearQuizSession } = useLearning();
+  const recordQuestionTime = (questionIndex) => {
+    if (questionTimesRef.current[questionIndex] !== undefined) return;
+    const elapsed = (Date.now() - questionStartedAtRef.current) / 1000;
+    questionTimesRef.current[questionIndex] = Math.max(
+      0,
+      Math.min(QUESTION_TIME_LIMIT, Math.round(elapsed * 10) / 10)
+    );
+  };
+
+  const { setQuizSession, clearQuizSession } = useLearning();
   const queryClient = useQueryClient();
   const activeRequestIdRef = useRef(0);
 
@@ -87,27 +103,18 @@ export default function QuizView() {
     setLoading(true);
     setError('');
     setGenerationStage(cleanCurrentVid ? 'Extracting YouTube video transcript...' : 'Generating adaptive questions...');
+    clearQuizSession();
+    questionTimesRef.current = {};
 
-    // B. Check video-specific cached session (strictly matching current cleanVideoId)
-    const existingVideoQuiz = (getQuizForVideo && cleanCurrentVid) ? getQuizForVideo(cleanCurrentVid) : null;
-    if (
-      !forceRegenerate &&
-      existingVideoQuiz &&
-      existingVideoQuiz.topic === currentTopic &&
-      existingVideoQuiz.module === currentModule &&
-      existingVideoQuiz.video_id === cleanCurrentVid &&
-      existingVideoQuiz.questions?.length
-    ) {
-      if (requestId === activeRequestIdRef.current) {
-        setQuizData(existingVideoQuiz);
-        setLoading(false);
-      }
+    if (!cleanCurrentVid) {
+      setError('Select a YouTube video before generating its quiz.');
+      setLoading(false);
       return;
     }
 
     try {
       let data;
-      if (forceRegenerate && cleanCurrentVid) {
+      if (forceRegenerate) {
         setGenerationStage('Regenerating transcript-grounded quiz...');
         data = await api.regenerateVideoQuiz(cleanCurrentVid, currentModule, null, currentTopic, currentVideoTitle);
       } else {
@@ -119,16 +126,22 @@ export default function QuizView() {
         return;
       }
 
-      const receivedVid = extractCleanVideoId(data?.video_id || cleanCurrentVid);
-      if (cleanCurrentVid && receivedVid && receivedVid !== cleanCurrentVid) {
+      const receivedVid = extractCleanVideoId(data?.video_id);
+      if (receivedVid !== cleanCurrentVid) {
         throw new Error(`Quiz response video ID mismatch: expected ${cleanCurrentVid}, received ${receivedVid}`);
+      }
+      if (!/^[a-f0-9]{64}$/i.test(data?.transcript_hash || '')) {
+        throw new Error('Quiz response did not include a valid transcript SHA-256 hash.');
+      }
+      if (data?.questions?.length !== 15) {
+        throw new Error('Quiz response must contain exactly 15 questions.');
       }
 
       const quizPayload = {
         ...data,
         topic: currentTopic,
         module: currentModule,
-        video_id: cleanCurrentVid || receivedVid,
+        video_id: cleanCurrentVid,
         video_title: data.video_title || currentVideoTitle || ''
       };
       setQuizData(quizPayload);
@@ -157,12 +170,15 @@ export default function QuizView() {
     setError('');
     setShowConfirmModal(false);
 
-    const activeQuiz = quizDataRef.current || savedQuiz;
+    const activeQuiz = quizDataRef.current;
     if (!activeQuiz) {
       setError('Quiz session could not be completed. Please click Retry.');
       setSubmitting(false);
       return;
     }
+    recordQuestionTime(currentIndexRef.current);
+    const responseTimeSeconds = Object.values(questionTimesRef.current)
+      .reduce((total, seconds) => total + seconds, 0);
 
     // Assemble final answers for all questions
     const finalAnswers = {};
@@ -179,10 +195,11 @@ export default function QuizView() {
         currentModule,
         finalAnswers,
         activeQuiz.video_id || currentVideoId,
-        activeQuiz.video_title || ''
+        activeQuiz.video_title || '',
+        responseTimeSeconds
       );
       // Clean up active quiz session for this video
-      clearQuizSession(activeQuiz.video_id || currentVideoId);
+      clearQuizSession();
       // Invalidate dashboard and learning caches so updated mastery shows instantly
       queryClient.invalidateQueries({ queryKey: ['dashboardSummary'] });
       queryClient.invalidateQueries({ queryKey: ['learningResume'] });
@@ -211,6 +228,7 @@ export default function QuizView() {
     // Reset countdown to exactly 30 seconds for this question
     setTimeLeft(QUESTION_TIME_LIMIT);
     setIsTransitioning(false);
+    questionStartedAtRef.current = Date.now();
 
     // Start clean 1-second ticking interval
     timerRef.current = setInterval(() => {
@@ -236,6 +254,7 @@ export default function QuizView() {
     if (isTransitioningRef.current || submitting) return;
     setIsTransitioning(true);
     stopTimer();
+    recordQuestionTime(currentIndexRef.current);
 
     const questions = quizDataRef.current?.questions || [];
     const total = questions.length || 15;
@@ -267,6 +286,7 @@ export default function QuizView() {
     if (isTransitioningRef.current || submitting) return;
     setIsTransitioning(true);
     stopTimer();
+    recordQuestionTime(currentIndex);
 
     const questions = quizData?.questions || [];
     const total = questions.length || 15;
@@ -310,6 +330,7 @@ export default function QuizView() {
       setUnansweredCountForModal(unansweredCount);
       setShowConfirmModal(true);
     } else {
+      recordQuestionTime(currentIndex);
       executeSubmit(selectedAnswers);
     }
   };
@@ -379,7 +400,7 @@ export default function QuizView() {
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
               <span style={{ fontSize: '0.82rem', color: '#818cf8', fontWeight: '700', textTransform: 'uppercase', letterSpacing: '0.5px' }}>
-                Video Quiz • {quizData?.difficulty?.toUpperCase() || 'ADAPTIVE'} LEVEL
+                Video Quiz • {difficultyLabel(quizData?.difficulty)?.toUpperCase() || 'ADAPTIVE'} LEVEL
               </span>
               <span className="badge badge-indigo" style={{ padding: '2px 8px', fontSize: '0.75rem' }}>
                 {totalQuestions} Questions
@@ -491,7 +512,7 @@ export default function QuizView() {
                 Question {currentIndex + 1} / {totalQuestions}
               </span>
               <span style={{ fontSize: '0.8rem', color: 'var(--text-dim)', textTransform: 'capitalize' }}>
-                Level: {currentQ.difficulty || quizData.difficulty}
+                Level: {difficultyLabel(currentQ.difficulty || quizData.difficulty)}
               </span>
             </div>
           </div>

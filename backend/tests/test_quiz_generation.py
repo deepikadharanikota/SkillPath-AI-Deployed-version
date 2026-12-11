@@ -15,7 +15,8 @@ from services.quiz_generation_service import (
     validate_question,
     validate_and_filter_quiz,
     format_quiz_for_client,
-    generate_video_quiz
+    generate_video_quiz,
+    QuestionValidationError
 )
 
 
@@ -177,6 +178,33 @@ class TestQuizGenerationService(unittest.TestCase):
         # Internal questions for Redis session DO contain correctAnswer
         internal_q = formatted["_internal_questions"][0]
         self.assertEqual(internal_q["correctAnswer"], "Option Beta")
+
+    @patch("services.quiz_generation_service._save_debug_prompt")
+    @patch("services.quiz_generation_service.transcript_service.chunk_transcript", return_value=[])
+    @patch(
+        "services.quiz_generation_service.openai_service.generate_structured_quiz",
+        return_value={"data": {"questions": []}}
+    )
+    def test_incomplete_llm_response_retries_then_fails_without_fallback(
+        self, mock_generate, _mock_chunks, _mock_debug
+    ):
+        transcript_data = {
+            "transcript": self.sample_transcript,
+            "segments": [],
+            "transcript_hash": "0" * 64
+        }
+        with self.assertRaises(QuestionValidationError):
+            generate_video_quiz(
+                video_id="i_LwzRVP7bg",
+                video_title="Transcript quiz test",
+                module_key="intro",
+                transcript_data=transcript_data,
+                difficulty="intermediate",
+                question_count=15,
+                topic="Machine Learning"
+            )
+        self.assertEqual(mock_generate.call_count, 2)
+        self.assertIn("Learner Difficulty: intermediate", mock_generate.call_args.kwargs["prompt"])
 
 
 if __name__ == "__main__":

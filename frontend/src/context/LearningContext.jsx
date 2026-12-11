@@ -27,9 +27,8 @@ export function LearningProvider({ children }) {
     }
   });
 
-  // 3. In-memory Quiz state (preserves active quiz progress across navigation, strictly keyed by video_id)
+  // 3. Active quiz attempt for the current route
   const [activeQuiz, setActiveQuiz] = useState(null);
-  const [quizzesByVideo, setQuizzesByVideo] = useState({});
 
   // 4. Learning Time State (persisted & live updated)
   const [learningHours, setLearningHours] = useState(0.0);
@@ -206,30 +205,10 @@ export function LearningProvider({ children }) {
 
   const setQuizSession = useCallback((quizData) => {
     setActiveQuiz(quizData);
-    if (quizData?.video_id) {
-      setQuizzesByVideo((prev) => ({
-        ...prev,
-        [quizData.video_id]: quizData
-      }));
-    }
   }, []);
 
-  const getQuizForVideo = useCallback((videoId) => {
-    if (!videoId) return null;
-    return quizzesByVideo[videoId] || null;
-  }, [quizzesByVideo]);
-
-  const clearQuizSession = useCallback((videoId = null) => {
+  const clearQuizSession = useCallback(() => {
     setActiveQuiz(null);
-    if (videoId) {
-      setQuizzesByVideo((prev) => {
-        const copy = { ...prev };
-        delete copy[videoId];
-        return copy;
-      });
-    } else {
-      setQuizzesByVideo({});
-    }
   }, []);
 
   const value = {
@@ -239,8 +218,6 @@ export function LearningProvider({ children }) {
     activeSession,
     updateActiveSession,
     activeQuiz,
-    quizzesByVideo,
-    getQuizForVideo,
     setQuizSession,
     clearQuizSession,
     learningHours,

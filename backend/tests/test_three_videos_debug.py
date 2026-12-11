@@ -27,6 +27,7 @@ from unittest.mock import MagicMock, patch
 
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.future import select
 
 import models
 from database import Base
@@ -173,11 +174,11 @@ class TestThreeVideosDebug(unittest.IsolatedAsyncioTestCase):
                 "difficulty": "beginner",
                 "questions": [
                     {
-                        "question_id": f"q_{clean_id}_1",
-                        "question": f"Question 1 unique to {clean_id}: {segments[1]['text']}",
+                        "question_id": f"q_{clean_id}_{question_index}",
+                        "question": f"What does this video explain about {segments[1]['text']}? Item {question_index}.",
                         "options": [
                             {"value": "A", "label": "Option Alpha"},
-                            {"value": "B", "label": segments[1]['text']},
+                            {"value": "B", "label": segments[1]["text"]},
                             {"value": "C", "label": "Option Gamma"},
                             {"value": "D", "label": "Option Delta"}
                         ],
@@ -186,28 +187,20 @@ class TestThreeVideosDebug(unittest.IsolatedAsyncioTestCase):
                         "difficulty": "beginner",
                         "transcript_timestamp": segments[1]["start"],
                         "supporting_transcript_excerpt": segments[1]["text"]
-                    },
-                    {
-                        "question_id": f"q_{clean_id}_2",
-                        "question": f"Question 2 unique to {clean_id}: {segments[2]['text']}",
-                        "options": [
-                            {"value": "A", "label": segments[2]['text']},
-                            {"value": "B", "label": "Option Bravo"},
-                            {"value": "C", "label": "Option Charlie"},
-                            {"value": "D", "label": "Option Echo"}
-                        ],
-                        "correct_answer": "A",
-                        "explanation": f"Directly stated in excerpt: {segments[2]['text']}",
-                        "difficulty": "beginner",
-                        "transcript_timestamp": segments[2]["start"],
-                        "supporting_transcript_excerpt": segments[2]["text"]
                     }
+                    for question_index in range(1, 16)
                 ]
             }
 
             # 5. Execute get_or_generate_video_quiz_flow
             async with self.async_session_maker() as session:
                 with patch("routers.quiz.transcript_service", self.transcript_svc), \
+                     patch.object(
+                         self.transcript_svc,
+                         "fetch_video_transcript",
+                         side_effect=lambda video_id, video_title="", force_refresh=False:
+                             self.transcript_svc.get_cached_transcript(video_id)
+                     ), \
                      patch("routers.quiz.generate_video_quiz", return_value=format_quiz_for_client(mock_openai_data)), \
                      patch("routers.quiz.redis_client.get", return_value=None), \
                      patch("routers.quiz.redis_client.set", return_value=True):
@@ -292,6 +285,112 @@ class TestThreeVideosDebug(unittest.IsolatedAsyncioTestCase):
         print(f"| Question Hash | {v1['question_hash'][:12]}... | {v2['question_hash'][:12]}... | {v3['question_hash'][:12]}... |")
         print(f"| Quiz Retrieval | {v1['retrieval_status']} | {v2['retrieval_status']} | {v3['retrieval_status']} |")
         print("="*80 + "\n")
+
+    async def test_pair_identity_reuses_versions_and_separates_difficulty_variants(self):
+        video_a = "i_LwzRVP7bg"
+        video_b = "KNAWp2S3w94"
+
+        class TranscriptStub:
+            transcripts = {}
+
+            def fetch_video_transcript(self, video_id, video_title="", force_refresh=False):
+                return self.transcripts[video_id]
+
+        transcript_stub = TranscriptStub()
+
+        def transcript_payload(video_id, text):
+            return {
+                "video_id": video_id,
+                "video_title": f"Title {video_id}",
+                "transcript": text,
+                "segments": [{"start": 0.0, "end": 60.0, "text": text}],
+                "transcript_hash": compute_transcript_hash(text),
+                "status": "success",
+                "estimated_duration_seconds": 60.0
+            }
+
+        def make_quiz(**kwargs):
+            source = kwargs["transcript_data"]
+            quiz = format_quiz_for_client({
+                "video_id": kwargs["video_id"],
+                "video_title": kwargs["video_title"],
+                "difficulty": kwargs["difficulty"],
+                "questions": [
+                    {
+                        "question_id": f"{kwargs['video_id']}-{index}",
+                        "question": f"Question {index} about {source['transcript'][:20]}",
+                        "options": [
+                            {"value": "A", "label": "Correct " + str(index)},
+                            {"value": "B", "label": "Wrong one " + str(index)},
+                            {"value": "C", "label": "Wrong two " + str(index)},
+                            {"value": "D", "label": "Wrong three " + str(index)}
+                        ],
+                        "correct_answer": "A",
+                        "explanation": "Supported by the selected video transcript.",
+                        "supporting_transcript_excerpt": source["transcript"][:80]
+                    }
+                    for index in range(15)
+                ]
+            })
+            quiz["transcript_hash"] = source["transcript_hash"]
+            return quiz
+
+        original_text = (
+            "This selected video explains supervised learning with labeled examples "
+            "and describes how models learn from their training data."
+        )
+        transcript_stub.transcripts[video_a] = transcript_payload(video_a, original_text)
+        transcript_stub.transcripts[video_b] = transcript_payload(video_b, original_text)
+
+        async with self.async_session_maker() as session:
+            with patch("routers.quiz.transcript_service", transcript_stub), \
+                 patch("routers.quiz.generate_video_quiz", side_effect=make_quiz) as generate, \
+                 patch("routers.quiz.redis_client.get", return_value=None), \
+                 patch("routers.quiz.redis_client.set", return_value=True):
+                first = await get_or_generate_video_quiz_flow(
+                    video_a, "Video A", "Machine Learning", "intro", "beginner",
+                    session, user_id=1
+                )
+                reused = await get_or_generate_video_quiz_flow(
+                    video_a, "Video A", "Machine Learning", "intro", "beginner",
+                    session, user_id=1
+                )
+                another_level = await get_or_generate_video_quiz_flow(
+                    video_a, "Video A", "Machine Learning", "intro", "advanced",
+                    session, user_id=2
+                )
+
+                self.assertEqual(len(first["questions"]), 15)
+                self.assertTrue(reused["from_cache"])
+                self.assertEqual(reused["db_record_id"], first["db_record_id"])
+                self.assertEqual(another_level["db_record_id"], first["db_record_id"])
+                self.assertEqual(generate.call_count, 2)
+
+                transcript_stub.transcripts[video_a] = transcript_payload(
+                    video_a, original_text + " The updated transcript now covers feature scaling."
+                )
+                updated = await get_or_generate_video_quiz_flow(
+                    video_a, "Video A", "Machine Learning", "intro", "advanced",
+                    session, user_id=1, force_regenerate=True
+                )
+                separate_video = await get_or_generate_video_quiz_flow(
+                    video_b, "Video B", "Machine Learning", "intro", "advanced",
+                    session, user_id=1
+                )
+
+                self.assertNotEqual(updated["transcript_hash"], first["transcript_hash"])
+                self.assertNotEqual(updated["db_record_id"], first["db_record_id"])
+                self.assertEqual(separate_video["transcript_hash"], first["transcript_hash"])
+                self.assertNotEqual(separate_video["db_record_id"], first["db_record_id"])
+
+                rows = (await session.execute(select(models.VideoQuiz))).scalars().all()
+                self.assertEqual(len(rows), 3)
+                original_record = next(row for row in rows if row.id == first["db_record_id"])
+                self.assertEqual(
+                    set(original_record.questions["variants"]),
+                    {"beginner", "advanced"},
+                    original_record.questions
+                )
 
     def test_missing_transcript_raises_explicit_error_without_fallback(self):
         """

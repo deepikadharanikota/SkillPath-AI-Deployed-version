@@ -89,13 +89,24 @@ def adapt_difficulty(topic: str, history: list, current_difficulty: str) -> str:
     if len(topic_history) < 3:
         return current_difficulty  # Not enough data yet
 
-    avg_score = sum(h["quizScore"] for h in topic_history) / len(topic_history)
+    scores = [float(h["quizScore"]) for h in topic_history]
+    avg_score = sum(scores) / len(scores)
     difficulties = ["beginner", "intermediate", "advanced"]
     current_idx = difficulties.index(current_difficulty)
+    consistent_improvement = (
+        scores[0] <= scores[1] <= scores[2]
+        and scores[2] - scores[0] >= 5
+        and scores[2] >= 70
+    )
+    consistent_decline = (
+        scores[0] >= scores[1] >= scores[2]
+        and scores[0] - scores[2] >= 10
+        and scores[2] < 70
+    )
 
-    if avg_score >= 80 and current_idx < 2:
+    if (avg_score >= 80 or consistent_improvement) and not consistent_decline and current_idx < 2:
         return difficulties[current_idx + 1]
-    elif avg_score < 50 and current_idx > 0:
+    elif (avg_score < 50 or consistent_decline) and current_idx > 0:
         return difficulties[current_idx - 1]
     return current_difficulty
 

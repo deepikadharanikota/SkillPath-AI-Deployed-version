@@ -34,6 +34,8 @@ from services.quiz_generation_service import (
     validate_and_filter_quiz,
     format_quiz_for_client
 )
+from routers.quiz import build_quiz_cache_key, _select_difficulty_from_history
+from environment import encode_action
 import models
 
 
@@ -151,28 +153,33 @@ class TestVideoQuizE2E(unittest.TestCase):
         for idx, v in enumerate(self.test_videos):
             # Mock LLM generating transcript-grounded question tailored to video v
             first_concept = v["transcript"].split(".")[1].strip()
+            generated_questions = []
+            for question_index in range(15):
+                generated_questions.append({
+                    "question_id": f"q_{v['id']}_{question_index + 1}",
+                    "question": (
+                        f"According to {v['title']}, what is explained about "
+                        f"{first_concept[:30]} in section {question_index + 1}?"
+                    ),
+                    "options": [
+                        {"value": "A", "label": f"Directly explained: {first_concept[:40]}"},
+                        {"value": "B", "label": f"Alternative explanation {question_index + 1}"},
+                        {"value": "C", "label": f"Unrelated answer {question_index + 1}"},
+                        {"value": "D", "label": f"Different concept {question_index + 1}"}
+                    ],
+                    "correct_answer": "A",
+                    "explanation": f"Supported by this video: {first_concept}",
+                    "difficulty": "beginner",
+                    "transcript_timestamp": 20.0 * (idx + 1),
+                    "supporting_transcript_excerpt": first_concept
+                })
+
             mock_openai.return_value = {
                 "data": {
                     "video_id": v["id"],
                     "video_title": v["title"],
                     "difficulty": "beginner",
-                    "questions": [
-                        {
-                            "question_id": f"q_{v['id']}_1",
-                            "question": f"Based on {v['title']}, what is true about {first_concept[:30]}?",
-                            "options": [
-                                {"value": "A", "label": f"Directly explained: {first_concept[:40]}"},
-                                {"value": "B", "label": "Arbitrary distractor Beta"},
-                                {"value": "C", "label": "Arbitrary distractor Gamma"},
-                                {"value": "D", "label": "Arbitrary distractor Delta"}
-                            ],
-                            "correct_answer": "A",
-                            "explanation": f"Supported by video: {first_concept}",
-                            "difficulty": "beginner",
-                            "transcript_timestamp": 20.0 * (idx + 1),
-                            "supporting_transcript_excerpt": first_concept
-                        }
-                    ]
+                    "questions": generated_questions
                 },
                 "model": "gpt-6.2-sol",
                 "duration_seconds": 1.2,
@@ -195,26 +202,94 @@ class TestVideoQuizE2E(unittest.TestCase):
                 module_key="intro",
                 transcript_data=transcript_data,
                 difficulty="beginner",
-                question_count=1,
+                question_count=15,
                 topic="Machine Learning"
             )
 
-            q = quiz["questions"][0]
-            # Check 4 options
-            self.assertEqual(len(q["options"]), 4)
-            # Check options unique
-            self.assertEqual(len(set(q["options"])), 4)
-            # Check internal answer exists
-            internal_q = quiz["_internal_questions"][0]
-            self.assertEqual(internal_q["correctAnswer"], q["options"][0])
-            # Check timestamp
-            self.assertGreater(q["transcript_timestamp"], 0.0)
+            self.assertIn("Learner Difficulty: beginner", mock_openai.call_args.kwargs["prompt"])
+            self.assertIn(v["transcript"], mock_openai.call_args.kwargs["prompt"])
+            self.assertEqual(len(quiz["questions"]), 15)
+            for q, internal_q in zip(quiz["questions"], quiz["_internal_questions"]):
+                self.assertEqual(len(q["options"]), 4)
+                self.assertEqual(len(set(q["options"])), 4)
+                self.assertIn(internal_q["correctAnswer"], q["options"])
+                self.assertTrue(internal_q["explanation"])
+                self.assertGreater(q["transcript_timestamp"], 0.0)
 
-            all_video_questions[v["id"]] = q["question"]
+            all_video_questions[v["id"]] = {q["question"] for q in quiz["questions"]}
 
         # Requirement 3: Questions from Video 1 are NOT reused for Video 2, 3, 4, 5
-        unique_question_stems = set(all_video_questions.values())
-        self.assertEqual(len(unique_question_stems), 5, "Every video must have unique, non-overlapping questions!")
+        for first_id, first_questions in all_video_questions.items():
+            for second_id, second_questions in all_video_questions.items():
+                if first_id != second_id:
+                    self.assertFalse(
+                        first_questions.intersection(second_questions),
+                        f"Questions from {first_id} leaked into {second_id}"
+                    )
+
+    def test_quiz_identity_includes_video_and_full_transcript_hash(self):
+        transcript_hash = compute_transcript_hash(self.test_videos[0]["transcript"])
+        key_a = build_quiz_cache_key("i_LwzRVP7bg", transcript_hash, "beginner", "test-model")
+        key_b = build_quiz_cache_key("KNAWp2S3w94", transcript_hash, "beginner", "test-model")
+        updated_hash = compute_transcript_hash(self.test_videos[0]["transcript"] + " Updated captions.")
+        key_updated = build_quiz_cache_key("i_LwzRVP7bg", updated_hash, "beginner", "test-model")
+        self.assertNotEqual(key_a, key_b)
+        self.assertIn(transcript_hash, key_a)
+        self.assertNotEqual(key_a, key_updated)
+
+    def test_rl_difficulty_adapts_per_user_history(self):
+        high_history = [
+            models.QuizHistory(
+                topic="Machine Learning",
+                percentage=95,
+                response_time_seconds=450,
+                total_questions=15
+            ),
+            models.QuizHistory(topic="Machine Learning", percentage=90),
+            models.QuizHistory(topic="Machine Learning", percentage=85)
+        ]
+        low_history = [
+            models.QuizHistory(topic="Machine Learning", percentage=45),
+            models.QuizHistory(topic="Machine Learning", percentage=40),
+            models.QuizHistory(topic="Machine Learning", percentage=30)
+        ]
+        stable_history = [
+            models.QuizHistory(topic="Machine Learning", percentage=65),
+            models.QuizHistory(topic="Machine Learning", percentage=65),
+            models.QuizHistory(topic="Machine Learning", percentage=65)
+        ]
+        improving_history = [
+            models.QuizHistory(topic="Machine Learning", percentage=75),
+            models.QuizHistory(topic="Machine Learning", percentage=65),
+            models.QuizHistory(topic="Machine Learning", percentage=60)
+        ]
+
+        class FixedAgent:
+            states = []
+
+            def act(self, state, explore=False):
+                self.states.append(state.copy())
+                return encode_action("Machine Learning", "intermediate"), None
+
+        fixed_agent = FixedAgent()
+        with patch("routers.learning.agent", fixed_agent):
+            self.assertEqual(
+                _select_difficulty_from_history("Machine Learning", high_history, 0.0),
+                "advanced"
+            )
+            self.assertEqual(
+                _select_difficulty_from_history("Machine Learning", low_history, 0.0),
+                "beginner"
+            )
+            self.assertEqual(
+                _select_difficulty_from_history("Machine Learning", stable_history, 0.0),
+                "intermediate"
+            )
+            self.assertEqual(
+                _select_difficulty_from_history("Machine Learning", improving_history, 0.0),
+                "advanced"
+            )
+        self.assertEqual(fixed_agent.states[0][-1], 1.0)
 
     def test_requirements_11_and_12_caching_and_hash_invalidation(self):
         """

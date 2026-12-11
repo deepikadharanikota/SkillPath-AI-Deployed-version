@@ -144,10 +144,10 @@ export const api = {
       throw err;
     }
   },
-  submitQuiz: (quiz_id, topic, module, answers, video_id = null, video_title = null) =>
+  submitQuiz: (quiz_id, topic, module, answers, video_id = null, video_title = null, response_time_seconds = null) =>
     request("/quiz/submit", {
       method: "POST",
-      body: { quiz_id, topic, module, answers, video_id, video_title },
+      body: { quiz_id, topic, module, answers, video_id, video_title, response_time_seconds },
     }),
   getQuizResults: (quiz_id) => request(`/quiz/${quiz_id}/results`),
   getQuizHistory: () => request("/quiz/history"),

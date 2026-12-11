@@ -8,31 +8,38 @@ grading with score and explanation breakdown, and dynamic ability adaptation.
 import os
 import json
 import uuid
-import random
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Header
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select
-from sqlalchemy import func
+from sqlalchemy import func, text
 from pydantic import BaseModel
 
 from database import get_db
 from redis_client import get_session, redis_client
 import models
-from data import QUIZ_BANK, TOPICS, MODULE_KEYS, MODULE_STRUCTURE, VIDEO_DB
+from data import TOPICS, MODULE_KEYS, MODULE_STRUCTURE, VIDEO_DB
 from roles_config import get_topic_syllabus, DSA_MODULE_KEYS, DSA_MODULE_ALIASES
 from skills_service import record_active_learning_day
 from services.openai_service import openai_service
-from services.transcript_service import transcript_service, extract_video_id, TranscriptUnavailableError
+from services.transcript_service import (
+    transcript_service,
+    extract_video_id,
+    compute_transcript_hash,
+    TranscriptUnavailableError
+)
 from services.quiz_generation_service import (
     generate_video_quiz,
     format_quiz_for_client,
     PROMPT_VERSION,
     compute_question_set_hash
 )
+from agent_utils import adapt_difficulty
+from environment import build_state, decode_action
 
 router = APIRouter()
 video_router = APIRouter()
@@ -189,42 +196,6 @@ JSON format:
 
     return []
 
-def _fallback_quiz_questions(topic: str, difficulty: str) -> List[Dict]:
-    """Fallback question generation guaranteeing EXACTLY 15 questions relevant to the topic."""
-    bank = list(QUIZ_BANK.get(topic, []))
-    if not bank:
-        # Check case-insensitive match
-        matched_key = next((k for k in QUIZ_BANK if k.lower() == topic.lower()), None)
-        if matched_key:
-            bank = list(QUIZ_BANK[matched_key])
-        else:
-            bank = list(QUIZ_BANK.get("Docker", []))
-
-    selected = list(bank)
-
-    # If topic bank has fewer than 15, repeat from this bank to stay topic-relevant
-    if len(selected) < 15 and selected:
-        while len(selected) < 15:
-            selected.extend(list(bank))
-
-    selected = selected[:15]
-
-    questions = []
-    for q in selected:
-        opts = list(q["opts"])
-        ans_idx = q["ans"]
-        correct_text = opts[ans_idx] if 0 <= ans_idx < len(opts) else opts[0]
-        random.shuffle(opts)
-
-        questions.append({
-            "question": q["q"],
-            "options": opts,
-            "correctAnswer": correct_text,
-            "difficulty": q.get("level", difficulty),
-            "explanation": q.get("explanation", f"Correct answer is '{correct_text}'.")
-        })
-    return questions
-
 def build_quiz_cache_key(
     video_id: str,
     transcript_hash: str,
@@ -233,10 +204,131 @@ def build_quiz_cache_key(
     prompt_version: str = PROMPT_VERSION,
     question_count: int = 15
 ) -> str:
-    """Builds a safe, deterministic cache key distinguishing all configuration attributes."""
+    """Cache quiz variants under the complete video/transcript identity."""
     clean_id = extract_video_id(video_id)
-    thash = (transcript_hash or "")[:16]
+    thash = (transcript_hash or "").lower()
+    if len(thash) != 64:
+        raise ValueError("A full SHA-256 transcript hash is required for video quiz caching.")
     return f"vquiz:{clean_id}:{thash}:{difficulty}:{model_version}:{prompt_version}:q{question_count}"
+
+
+def _select_difficulty_from_history(
+    topic: str,
+    history: List[models.QuizHistory],
+    fatigue: float,
+) -> str:
+    """Let the trained DQN select difficulty from this user's existing RL state inputs."""
+    topic_scores: Dict[str, List[float]] = {}
+    recent_scores = []
+    for attempt in reversed(history):
+        score = attempt.percentage if attempt.percentage is not None else attempt.quiz_score
+        if score is None:
+            continue
+        score = float(score)
+        recent_scores.append(score)
+        if attempt.topic:
+            topic_scores.setdefault(attempt.topic, []).append(score)
+
+    response_times = [
+        float(attempt.response_time_seconds) / max(int(attempt.total_questions or 1), 1)
+        for attempt in history[:3]
+        if attempt.response_time_seconds is not None
+    ]
+    response_time_fatigue = (
+        min(1.0, sum(response_times) / len(response_times) / 30.0)
+        if response_times else 0.0
+    )
+    topic_mastery = {
+        name: sum(scores) / len(scores) / 100.0
+        for name, scores in topic_scores.items()
+    }
+    state = build_state(topic_mastery, recent_scores[-3:], max(fatigue, response_time_fatigue))
+    from routers.learning import agent
+
+    action, _ = agent.act(state, explore=False)
+    _, rl_difficulty = decode_action(action)
+
+    # Keep the existing recommender's explainable 3-attempt adaptation guard.
+    topic_history = [
+        {"topic": attempt.topic, "quizScore": float(
+            attempt.percentage if attempt.percentage is not None else attempt.quiz_score or 0
+        )}
+        for attempt in reversed(history)
+        if attempt.topic == topic
+    ][-3:]
+    return adapt_difficulty(topic, topic_history, rl_difficulty)
+
+
+def _quiz_variants(stored_questions, stored_difficulty: str) -> Dict[str, List[Dict]]:
+    """Read both the legacy array format and the versioned per-difficulty format."""
+    if isinstance(stored_questions, dict):
+        variants = stored_questions.get("variants", {})
+        return dict(variants) if isinstance(variants, dict) else {}
+    if isinstance(stored_questions, list) and stored_difficulty:
+        return {stored_difficulty: stored_questions}
+    return {}
+
+
+def _valid_cached_questions(questions, transcript_text: str) -> bool:
+    if not isinstance(questions, list) or len(questions) != 15:
+        return False
+    transcript_words = set(re.findall(r"[a-zA-Z0-9]+", transcript_text.lower()))
+    seen_stems = set()
+    for question in questions:
+        if not isinstance(question, dict):
+            return False
+        options = question.get("options")
+        correct_answer = question.get("correctAnswer")
+        stem = str(question.get("question", "")).strip()
+        normalized_stem = re.sub(r"\W+", "", stem.lower())
+        excerpt = str(question.get("supporting_transcript_excerpt", "")).strip()
+        excerpt_words = [
+            word for word in re.findall(r"[a-zA-Z0-9]+", excerpt.lower())
+            if len(word) > 3
+        ]
+        if (
+            not stem
+            or normalized_stem in seen_stems
+            or not excerpt_words
+            or not isinstance(options, list)
+            or len(options) != 4
+            or len({str(option).strip().lower() for option in options}) != 4
+            or not correct_answer
+            or str(correct_answer).strip().lower()
+            not in {str(option).strip().lower() for option in options}
+            or not str(question.get("explanation", "")).strip()
+            or len(str(question.get("explanation", "")).strip()) > 500
+            or sum(word in transcript_words for word in excerpt_words) / len(excerpt_words) < 0.6
+        ):
+            return False
+        meaningful_stem_words = {
+            word for word in re.findall(r"[a-zA-Z0-9]+", stem.lower())
+            if len(word) > 4 and word not in {
+                "which", "where", "what", "when", "whose", "about", "video",
+                "according", "following", "correct", "statement", "described",
+                "question", "transcript", "explained", "explain", "section", "item"
+            }
+        }
+        if meaningful_stem_words and not meaningful_stem_words.intersection(excerpt_words):
+            return False
+        seen_stems.add(normalized_stem)
+    return True
+
+
+async def _get_rl_selected_difficulty(
+    db: AsyncSession,
+    user: models.User,
+    user_state: models.UserState,
+    topic: str
+) -> str:
+    history_result = await db.execute(
+        select(models.QuizHistory)
+        .filter(models.QuizHistory.user_id == user.id)
+        .order_by(models.QuizHistory.id.desc())
+        .limit(30)
+    )
+    history = history_result.scalars().all()
+    return _select_difficulty_from_history(topic, history, float(user_state.fatigue or 0.0))
 
 
 def log_quiz_diagnostic(
@@ -292,8 +384,8 @@ async def get_or_generate_video_quiz_flow(
     Bulletproof video-specific quiz generation & caching pipeline:
     1. Extracts and validates clean YouTube video ID.
     2. Fetches exact transcript and computes SHA-256 hash FIRST.
-    3. Builds safe multi-attribute cache key (video_id + transcript_hash + difficulty + model + prompt + count).
-    4. Reuses cached quiz from Redis or video_quizzes table ONLY when exact attributes match.
+    3. Identifies the quiz by the complete (video_id, transcript_hash) pair.
+    4. Reuses the matching difficulty variant from Redis or the single database identity row.
     5. On cache miss or transcript update, invokes OpenAI with ground-truth transcript.
     6. Stores newly generated questions with all metadata in Supabase PostgreSQL & Redis.
     7. Emits structured diagnostic log without leaking credentials.
@@ -305,12 +397,12 @@ async def get_or_generate_video_quiz_flow(
             detail=f"Invalid YouTube video ID or URL: '{video_id}'"
         )
 
-    # 1. Extract transcript & compute hash FIRST
+    # 1. Refresh the selected video's transcript before looking up its quiz identity.
     try:
         transcript_data = transcript_service.fetch_video_transcript(
             clean_vid,
             video_title=video_title,
-            force_refresh=force_regenerate
+            force_refresh=True
         )
     except TranscriptUnavailableError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -321,7 +413,10 @@ async def get_or_generate_video_quiz_flow(
         )
 
     transcript_text = transcript_data.get("transcript", "")
-    transcript_hash = transcript_data.get("transcript_hash", "")
+    if not isinstance(transcript_text, str) or len(transcript_text.strip()) < 50:
+        raise HTTPException(status_code=400, detail=f"Video '{clean_vid}' has no usable transcript.")
+    transcript_hash = compute_transcript_hash(transcript_text)
+    transcript_data["transcript_hash"] = transcript_hash
     transcript_char_count = len(transcript_text)
 
     # 2. Resolve video title if missing
@@ -348,13 +443,22 @@ async def get_or_generate_video_quiz_flow(
         question_count=question_count
     )
 
-    # 4. Check Redis cache first (unless force_regenerate)
+    if question_count != 15:
+        raise HTTPException(status_code=422, detail="Video quizzes must contain exactly 15 questions.")
+
+    # 4. Check the difficulty-variant cache (always scoped to the complete identity).
     if not force_regenerate:
         try:
             redis_cached = await redis_client.get(cache_key)
             if redis_cached:
                 cached_data = json.loads(redis_cached)
-                if cached_data.get("video_id") == clean_vid and cached_data.get("questions"):
+                if (
+                    cached_data.get("video_id") == clean_vid
+                    and cached_data.get("transcript_hash") == transcript_hash
+                    and cached_data.get("difficulty") == difficulty
+                    and _valid_cached_questions(cached_data.get("_internal_questions"), transcript_text)
+                    and len(cached_data.get("questions", [])) == question_count
+                ):
                     q_set_hash = compute_question_set_hash(cached_data.get("questions", []))
                     log_quiz_diagnostic(
                         user_id=user_id,
@@ -377,62 +481,67 @@ async def get_or_generate_video_quiz_flow(
         except Exception as redis_err:
             logging.warning(f"Redis cache lookup error: {redis_err}")
 
-    # 5. Check Database cache (filtering strictly by video_id, transcript_hash, difficulty, question_count)
-    if not force_regenerate:
-        stmt = (
-            select(models.VideoQuiz)
-            .filter(
-                models.VideoQuiz.video_id == clean_vid,
-                models.VideoQuiz.transcript_hash == transcript_hash,
-                models.VideoQuiz.difficulty == difficulty,
-                models.VideoQuiz.question_count == question_count
+    # Serialize misses for this identity so concurrent requests cannot insert
+    # competing quiz records or call the LLM repeatedly for the same variant.
+    if db.get_bind().dialect.name == "postgresql":
+        try:
+            await db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:identity_key), 0)"),
+                {"identity_key": f"{clean_vid}:{transcript_hash}"}
             )
-            .order_by(models.VideoQuiz.id.desc())
+        except Exception as lock_error:
+            await db.rollback()
+            raise HTTPException(status_code=503, detail="Quiz generation is temporarily unavailable.") from lock_error
+
+    result = await db.execute(
+        select(models.VideoQuiz).filter(
+            models.VideoQuiz.video_id == clean_vid,
+            models.VideoQuiz.transcript_hash == transcript_hash
         )
-        res = await db.execute(stmt)
-        cached = res.scalars().first()
+    )
+    cached = result.scalars().first()
+    variants = _quiz_variants(cached.questions, cached.difficulty) if cached else {}
 
-        if cached and cached.questions and cached.video_id == clean_vid:
-            formatted = format_quiz_for_client({
-                "video_id": clean_vid,
-                "video_title": cached.video_title or eff_title,
-                "difficulty": difficulty,
-                "questions": cached.questions
-            })
-            formatted["transcript_hash"] = transcript_hash
-            formatted["from_cache"] = True
-            formatted["db_record_id"] = cached.id
-            formatted["cache_key"] = cache_key
-            formatted["prompt_version"] = cached.prompt_version or prompt_version
-            formatted["model_used"] = cached.model_version or model_name
+    # A cached bank is reusable only if it is complete and belongs to this difficulty.
+    cached_questions = variants.get(difficulty)
+    if not force_regenerate and _valid_cached_questions(cached_questions, transcript_text):
+        formatted = format_quiz_for_client({
+            "video_id": clean_vid,
+            "video_title": cached.video_title or eff_title,
+            "difficulty": difficulty,
+            "questions": cached_questions
+        })
+        formatted["transcript_hash"] = transcript_hash
+        formatted["from_cache"] = True
+        formatted["db_record_id"] = cached.id
+        formatted["cache_key"] = cache_key
+        formatted["prompt_version"] = cached.prompt_version or prompt_version
+        formatted["model_used"] = cached.model_version or model_name
+        q_set_hash = compute_question_set_hash(formatted.get("questions", []))
+        log_quiz_diagnostic(
+            user_id=user_id,
+            module_key=module_key,
+            video_id=clean_vid,
+            video_title=eff_title,
+            transcript_char_count=transcript_char_count,
+            transcript_hash=transcript_hash,
+            transcript_preview=transcript_text[:300],
+            model_name=model_name,
+            prompt_version=prompt_version,
+            cache_key=cache_key,
+            from_cache=True,
+            db_record_id=cached.id,
+            question_count=len(formatted.get("questions", [])),
+            question_set_hash=q_set_hash
+        )
+        await db.commit()
+        try:
+            await redis_client.set(cache_key, json.dumps(formatted), ex=86400 * 7)
+        except Exception as redis_err:
+            logging.warning(f"Failed to warm quiz cache: {redis_err}")
+        return formatted
 
-            q_set_hash = compute_question_set_hash(formatted.get("questions", []))
-            log_quiz_diagnostic(
-                user_id=user_id,
-                module_key=module_key,
-                video_id=clean_vid,
-                video_title=eff_title,
-                transcript_char_count=transcript_char_count,
-                transcript_hash=transcript_hash,
-                transcript_preview=transcript_text[:300],
-                model_name=model_name,
-                prompt_version=prompt_version,
-                cache_key=cache_key,
-                from_cache=True,
-                db_record_id=cached.id,
-                question_count=len(formatted.get("questions", [])),
-                question_set_hash=q_set_hash
-            )
-
-            # Warm Redis
-            try:
-                await redis_client.set(cache_key, json.dumps(formatted), ex=86400 * 7)
-            except Exception:
-                pass
-
-            return formatted
-
-    # 6. CACHE MISS: Generate fresh video-specific quiz with OpenAI
+    # 5. Cache miss: generate only from this video's transcript at the RL-selected level.
     try:
         gen_quiz = generate_video_quiz(
             video_id=clean_vid,
@@ -443,6 +552,8 @@ async def get_or_generate_video_quiz_flow(
             question_count=question_count,
             topic=topic
         )
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
     except RuntimeError as e:
         err_msg = str(e)
         if "quota" in err_msg.lower() or "credits" in err_msg.lower():
@@ -451,25 +562,47 @@ async def get_or_generate_video_quiz_flow(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to generate quiz: {e}")
 
-    # 7. Store in Supabase PostgreSQL (video_quizzes table)
+    if len(gen_quiz.get("questions", [])) != question_count or not _valid_cached_questions(
+        gen_quiz.get("_internal_questions"), transcript_text
+    ):
+        raise HTTPException(status_code=502, detail="LLM did not return a complete valid 15-question quiz.")
+
+    variants[difficulty] = gen_quiz["_internal_questions"]
     now_iso = datetime.now(timezone.utc).isoformat()
-    db_quiz = models.VideoQuiz(
-        video_id=clean_vid,
-        video_title=eff_title,
-        module_key=module_key,
-        topic=topic,
-        transcript_hash=transcript_hash,
-        difficulty=difficulty,
-        version=1,
-        prompt_version=prompt_version,
-        model_version=model_name,
-        question_count=question_count,
-        cache_key=cache_key,
-        questions=gen_quiz["_internal_questions"],
-        created_at=now_iso,
-        updated_at=now_iso
-    )
-    db.add(db_quiz)
+    if cached:
+        db_quiz = cached
+        db_quiz.video_title = eff_title
+        db_quiz.module_key = module_key
+        db_quiz.topic = topic
+        db_quiz.difficulty = difficulty
+        db_quiz.prompt_version = prompt_version
+        db_quiz.model_version = model_name
+        db_quiz.question_count = question_count
+        db_quiz.cache_key = cache_key
+        db_quiz.questions = {"variants": variants}
+        db_quiz.updated_at = now_iso
+    else:
+        version_result = await db.execute(
+            select(func.max(models.VideoQuiz.version)).filter(models.VideoQuiz.video_id == clean_vid)
+        )
+        next_version = (version_result.scalar() or 0) + 1
+        db_quiz = models.VideoQuiz(
+            video_id=clean_vid,
+            video_title=eff_title,
+            module_key=module_key,
+            topic=topic,
+            transcript_hash=transcript_hash,
+            difficulty=difficulty,
+            version=next_version,
+            prompt_version=prompt_version,
+            model_version=model_name,
+            question_count=question_count,
+            cache_key=cache_key,
+            questions={"variants": variants},
+            created_at=now_iso,
+            updated_at=now_iso
+        )
+        db.add(db_quiz)
     await db.commit()
     await db.refresh(db_quiz)
 
@@ -530,112 +663,54 @@ async def generate_quiz(
     is_dsa_topic = topic in ("Data Structures & Algorithms", "DSA")
     eff_module = DSA_MODULE_ALIASES.get(module, module) if is_dsa_topic else module
 
-    # Determine adaptive difficulty from RL/user_state
-    ability_info = (user_state.topic_ability or {}).get(topic, {})
-    chosen_difficulty = difficulty or ability_info.get("videoLevel", user_state.current_difficulty or "beginner")
+    # Difficulty is selected server-side by the existing trained DQN and this
+    # user's own recent quiz history; callers cannot override the RL action.
+    chosen_difficulty = await _get_rl_selected_difficulty(db, user, user_state, topic)
 
-    # If video_id is not provided, look up the active or first video for this topic and module
+    if not video_id:
+        raise HTTPException(status_code=400, detail="A selected YouTube video_id is required to generate a quiz.")
+
     target_vid_id = video_id
     target_vid_title = video_title or ""
+    quiz_res = await get_or_generate_video_quiz_flow(
+        video_id=target_vid_id,
+        video_title=target_vid_title,
+        topic=topic,
+        module_key=eff_module,
+        difficulty=chosen_difficulty,
+        db=db,
+        user_id=user.id,
+        question_count=15,
+        force_regenerate=force
+    )
 
-    avail_vids = VIDEO_DB.get(topic, {}).get(chosen_difficulty, {}).get(eff_module, [])
-    if not target_vid_id:
-        if user_state and user_state.last_video_id and (user_state.current_topic == topic):
-            target_vid_id = user_state.last_video_id
-            target_vid_title = getattr(user_state, "last_video_title", "") or ""
-        elif avail_vids:
-            target_vid_id = avail_vids[0].get("url") or avail_vids[0].get("id")
-            target_vid_title = avail_vids[0].get("title", "")
-
-    # Video completion check
-    video_prog = dict(user_state.video_progress or {})
-    topic_vids = video_prog.get(topic, {})
-    completed_vids = topic_vids.get(eff_module, topic_vids.get(module, []))
-
-    required_count = 1 if is_dsa_topic else (2 if eff_module in ("core", "advanced") else 1)
-    if 0 < len(avail_vids) < required_count:
-        required_count = len(avail_vids)
-    elif len(avail_vids) == 0:
-        required_count = 1
-
-    # If video_id is specifically provided, verify that the user completed this video or module
-    if target_vid_id:
-        clean_target_id = extract_video_id(target_vid_id)
-        is_completed = any(clean_target_id in str(cv) for cv in completed_vids)
-        if not is_completed and len(completed_vids) < required_count:
-            # Allow taking quiz if video was marked complete or if student has completed required videos
-            pass
-
-    # Generate or retrieve video-specific quiz
-    if target_vid_id:
-        quiz_res = await get_or_generate_video_quiz_flow(
-            video_id=target_vid_id,
-            video_title=target_vid_title,
-            topic=topic,
-            module_key=eff_module,
-            difficulty=chosen_difficulty,
-            db=db,
-            user_id=user.id,
-            question_count=15,
-            force_regenerate=force
-        )
-
-        quiz_id = str(uuid.uuid4())
-        stored_payload = {
-            "quiz_id": quiz_id,
-            "video_id": extract_video_id(target_vid_id),
-            "video_title": quiz_res.get("video_title", target_vid_title),
-            "topic": topic,
-            "module": eff_module,
-            "difficulty": chosen_difficulty,
-            "cache_key": quiz_res.get("cache_key"),
-            "transcript_hash": quiz_res.get("transcript_hash"),
-            "questions": quiz_res.get("_internal_questions", quiz_res.get("questions", []))
-        }
-        await redis_client.set(f"quiz:{quiz_id}", json.dumps(stored_payload), ex=3600)
-
-        return {
-            "quiz_id": quiz_id,
-            "video_id": extract_video_id(target_vid_id),
-            "video_title": quiz_res.get("video_title", target_vid_title),
-            "topic": topic,
-            "module": eff_module,
-            "difficulty": chosen_difficulty,
-            "total_questions": len(quiz_res["questions"]),
-            "questions": quiz_res["questions"],
-            "from_cache": quiz_res.get("from_cache", False),
-            "cache_key": quiz_res.get("cache_key"),
-            "transcript_hash": quiz_res.get("transcript_hash")
-        }
-
-    # Fallback to module questions if no video was found
-    questions = _fallback_quiz_questions(topic, chosen_difficulty)
     quiz_id = str(uuid.uuid4())
     stored_payload = {
         "quiz_id": quiz_id,
+        "user_id": user.id,
+        "video_id": extract_video_id(target_vid_id),
+        "video_title": quiz_res.get("video_title", target_vid_title),
         "topic": topic,
         "module": eff_module,
         "difficulty": chosen_difficulty,
-        "questions": questions
+        "cache_key": quiz_res.get("cache_key"),
+        "transcript_hash": quiz_res.get("transcript_hash"),
+        "questions": quiz_res.get("_internal_questions", [])
     }
     await redis_client.set(f"quiz:{quiz_id}", json.dumps(stored_payload), ex=3600)
 
-    client_questions = []
-    for idx, q in enumerate(questions):
-        client_questions.append({
-            "id": idx,
-            "question": q["question"],
-            "options": q["options"],
-            "difficulty": q.get("difficulty", chosen_difficulty)
-        })
-
     return {
         "quiz_id": quiz_id,
+        "video_id": extract_video_id(target_vid_id),
+        "video_title": quiz_res.get("video_title", target_vid_title),
         "topic": topic,
         "module": eff_module,
         "difficulty": chosen_difficulty,
-        "total_questions": len(client_questions),
-        "questions": client_questions
+        "total_questions": len(quiz_res["questions"]),
+        "questions": quiz_res["questions"],
+        "from_cache": quiz_res.get("from_cache", False),
+        "cache_key": quiz_res.get("cache_key"),
+        "transcript_hash": quiz_res.get("transcript_hash")
     }
 
 
@@ -667,11 +742,9 @@ async def generate_video_quiz_endpoint(
     res = await db.execute(select(models.UserState).filter(models.UserState.user_id == user.id))
     user_state = res.scalars().first()
 
-    eff_diff = req.difficulty
-    if not eff_diff and user_state:
-        ability_info = (user_state.topic_ability or {}).get(req.topic, {})
-        eff_diff = ability_info.get("videoLevel", user_state.current_difficulty or "beginner")
-    eff_diff = eff_diff or "beginner"
+    if not user_state:
+        raise HTTPException(status_code=404, detail="User state not found")
+    eff_diff = await _get_rl_selected_difficulty(db, user, user_state, req.topic or "Machine Learning")
 
     quiz_res = await get_or_generate_video_quiz_flow(
         video_id=video_id,
@@ -687,6 +760,7 @@ async def generate_video_quiz_endpoint(
     quiz_id = str(uuid.uuid4())
     stored_payload = {
         "quiz_id": quiz_id,
+        "user_id": user.id,
         "video_id": extract_video_id(video_id),
         "video_title": quiz_res.get("video_title", req.video_title),
         "topic": req.topic or "Machine Learning",
@@ -729,11 +803,9 @@ async def get_video_quiz_endpoint(
     """
     res = await db.execute(select(models.UserState).filter(models.UserState.user_id == user.id))
     user_state = res.scalars().first()
-    eff_diff = difficulty
-    if not eff_diff and user_state:
-        ability_info = (user_state.topic_ability or {}).get(topic, {})
-        eff_diff = ability_info.get("videoLevel", user_state.current_difficulty or "beginner")
-    eff_diff = eff_diff or "beginner"
+    if not user_state:
+        raise HTTPException(status_code=404, detail="User state not found")
+    eff_diff = await _get_rl_selected_difficulty(db, user, user_state, topic or "Machine Learning")
 
     quiz_res = await get_or_generate_video_quiz_flow(
         video_id=video_id,
@@ -749,6 +821,7 @@ async def get_video_quiz_endpoint(
     quiz_id = str(uuid.uuid4())
     stored_payload = {
         "quiz_id": quiz_id,
+        "user_id": user.id,
         "video_id": extract_video_id(video_id),
         "video_title": quiz_res.get("video_title", ""),
         "topic": topic,
@@ -790,11 +863,9 @@ async def regenerate_video_quiz_endpoint(
     req = payload or VideoQuizGenPayload()
     res = await db.execute(select(models.UserState).filter(models.UserState.user_id == user.id))
     user_state = res.scalars().first()
-    eff_diff = req.difficulty
-    if not eff_diff and user_state:
-        ability_info = (user_state.topic_ability or {}).get(req.topic, {})
-        eff_diff = ability_info.get("videoLevel", user_state.current_difficulty or "beginner")
-    eff_diff = eff_diff or "beginner"
+    if not user_state:
+        raise HTTPException(status_code=404, detail="User state not found")
+    eff_diff = await _get_rl_selected_difficulty(db, user, user_state, req.topic or "Machine Learning")
 
     quiz_res = await get_or_generate_video_quiz_flow(
         video_id=video_id,
@@ -811,6 +882,7 @@ async def regenerate_video_quiz_endpoint(
     quiz_id = str(uuid.uuid4())
     stored_payload = {
         "quiz_id": quiz_id,
+        "user_id": user.id,
         "video_id": extract_video_id(video_id),
         "video_title": quiz_res.get("video_title", req.video_title),
         "topic": req.topic or "Machine Learning",
@@ -841,6 +913,7 @@ class QuizSubmitPayload(BaseModel):
     module: str
     video_id: Optional[str] = None
     video_title: Optional[str] = None
+    response_time_seconds: Optional[float] = None
     answers: Dict[str, str] # { "0": "User Chosen Answer", ... }
 
 @router.post("/submit")
@@ -856,7 +929,12 @@ async def submit_quiz(
     quiz_raw = await redis_client.get(f"quiz:{payload.quiz_id}")
     if not quiz_raw:
         # Check if already submitted and saved in DB
-        hist_res = await db.execute(select(models.QuizHistory).filter(models.QuizHistory.quiz_id == payload.quiz_id))
+        hist_res = await db.execute(
+            select(models.QuizHistory).filter(
+                models.QuizHistory.quiz_id == payload.quiz_id,
+                models.QuizHistory.user_id == user.id
+            )
+        )
         existing_hist = hist_res.scalars().first()
         if existing_hist:
             return {
@@ -865,13 +943,21 @@ async def submit_quiz(
                 "score": existing_hist.score,
                 "total_questions": existing_hist.total_questions,
                 "percentage": existing_hist.percentage,
+                "video_id": existing_hist.video_id,
+                "transcript_hash": existing_hist.transcript_hash,
                 "questions": existing_hist.questions
             }
         raise HTTPException(status_code=400, detail="Quiz session expired or not found. Please restart quiz.")
 
     quiz_data = json.loads(quiz_raw)
+    if quiz_data.get("user_id") != user.id:
+        raise HTTPException(status_code=404, detail="Quiz session not found.")
+    if payload.video_id and payload.video_id != quiz_data.get("video_id"):
+        raise HTTPException(status_code=400, detail="Submitted video does not match the quiz session.")
     questions = quiz_data["questions"]
     total = len(questions)
+    if total != 15:
+        raise HTTPException(status_code=400, detail="Quiz session is incomplete or invalid.")
 
     score = 0
     incorrect_count = 0
@@ -1018,6 +1104,7 @@ async def submit_quiz(
         module_key=eff_module,
         video_id=eff_video_id,
         video_title=eff_video_title,
+        transcript_hash=quiz_data.get("transcript_hash"),
         difficulty=quiz_data["difficulty"],
         quiz_score=percentage,
         code_score=100.0 if module_passed else 50.0,
@@ -1030,7 +1117,11 @@ async def submit_quiz(
         total_questions=total,
         percentage=percentage,
         unanswered=unanswered_count,
-        completed_at=now_iso
+        completed_at=now_iso,
+        response_time_seconds=(
+            max(0.0, min(float(payload.response_time_seconds), total * 30.0))
+            if payload.response_time_seconds is not None else None
+        )
     )
     db.add(history_entry)
 
@@ -1073,12 +1164,14 @@ async def submit_quiz(
         "quiz_id": payload.quiz_id,
         "video_id": eff_video_id,
         "video_title": eff_video_title,
+        "transcript_hash": quiz_data.get("transcript_hash"),
         "topic": topic,
         "module": payload.module,
         "difficulty": quiz_data["difficulty"],
         "score": score,
         "total_questions": total,
         "percentage": percentage,
+        "response_time_seconds": history_entry.response_time_seconds,
         "correct_count": correct_count,
         "incorrect_count": incorrect_count,
         "unanswered_count": unanswered_count,
@@ -1113,12 +1206,16 @@ async def get_quiz_results(
 
     return {
         "quiz_id": hist.quiz_id,
+        "video_id": hist.video_id,
+        "video_title": hist.video_title,
+        "transcript_hash": hist.transcript_hash,
         "topic": hist.topic,
         "module": hist.module_key,
         "difficulty": hist.difficulty,
         "score": corr,
         "total_questions": tot,
         "percentage": hist.percentage or hist.quiz_score or round(corr / tot * 100, 1),
+        "response_time_seconds": hist.response_time_seconds,
         "correct_count": corr,
         "incorrect_count": incorr,
         "unanswered_count": unans,
@@ -1146,10 +1243,13 @@ async def get_quiz_history(
                 "quiz_id": h.quiz_id,
                 "topic": h.topic,
                 "module": h.module_key,
+                "video_id": h.video_id,
+                "transcript_hash": h.transcript_hash,
                 "difficulty": h.difficulty,
                 "score": h.score,
                 "total_questions": h.total_questions,
                 "percentage": h.percentage or h.quiz_score,
+                "response_time_seconds": h.response_time_seconds,
                 "completed_at": h.completed_at
             }
             for h in history

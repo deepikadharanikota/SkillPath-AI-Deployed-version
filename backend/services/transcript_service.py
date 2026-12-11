@@ -134,6 +134,8 @@ class TranscriptService:
                 with open(cache_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     if data.get("status") == "success" and data.get("transcript"):
+                        data["video_id"] = video_id
+                        data["transcript_hash"] = compute_transcript_hash(data["transcript"])
                         return data
             except Exception as e:
                 logger.warning(f"Error reading transcript cache for {video_id}: {e}")

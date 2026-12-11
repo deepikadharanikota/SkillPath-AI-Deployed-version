@@ -89,8 +89,13 @@ CREATE TABLE IF NOT EXISTS public.quiz_history (
     total_questions INTEGER DEFAULT 0,
     percentage DOUBLE PRECISION DEFAULT 0.0,
     unanswered INTEGER DEFAULT 0,
-    completed_at VARCHAR
+    completed_at VARCHAR,
+    transcript_hash VARCHAR,
+    response_time_seconds DOUBLE PRECISION
 );
+
+ALTER TABLE public.quiz_history ADD COLUMN IF NOT EXISTS transcript_hash VARCHAR;
+ALTER TABLE public.quiz_history ADD COLUMN IF NOT EXISTS response_time_seconds DOUBLE PRECISION;
 
 CREATE INDEX IF NOT EXISTS ix_quiz_history_id ON public.quiz_history (id);
 CREATE INDEX IF NOT EXISTS ix_quiz_history_user_id ON public.quiz_history (user_id);
@@ -128,12 +133,43 @@ CREATE TABLE IF NOT EXISTS public.video_quizzes (
     cache_key VARCHAR,
     questions JSONB NOT NULL,
     created_at VARCHAR,
-    updated_at VARCHAR
+    updated_at VARCHAR,
+    CONSTRAINT uq_video_quizzes_video_transcript UNIQUE (video_id, transcript_hash)
 );
 
 CREATE INDEX IF NOT EXISTS ix_video_quizzes_lookup ON public.video_quizzes (video_id, transcript_hash, difficulty);
 CREATE INDEX IF NOT EXISTS ix_video_quizzes_video_id ON public.video_quizzes (video_id);
 CREATE INDEX IF NOT EXISTS ix_video_quizzes_cache_key ON public.video_quizzes (cache_key);
+
+WITH per_difficulty AS (
+    SELECT DISTINCT ON (video_id, transcript_hash, difficulty)
+           video_id, transcript_hash, difficulty, questions, id
+    FROM public.video_quizzes
+    ORDER BY video_id, transcript_hash, difficulty, id DESC
+), variants AS (
+    SELECT video_id, transcript_hash, jsonb_object_agg(difficulty, questions) AS questions_by_difficulty
+    FROM per_difficulty
+    GROUP BY video_id, transcript_hash
+), ranked AS (
+    SELECT id, video_id, transcript_hash,
+           ROW_NUMBER() OVER (PARTITION BY video_id, transcript_hash ORDER BY id DESC) AS row_num,
+           COUNT(*) OVER (PARTITION BY video_id, transcript_hash) AS pair_count
+    FROM public.video_quizzes
+)
+UPDATE public.video_quizzes AS q
+SET questions = jsonb_build_object('variants', variants.questions_by_difficulty)
+FROM ranked
+JOIN variants USING (video_id, transcript_hash)
+WHERE q.id = ranked.id AND ranked.row_num = 1 AND ranked.pair_count > 1;
+
+DELETE FROM public.video_quizzes AS older
+USING public.video_quizzes AS newer
+WHERE older.video_id = newer.video_id
+  AND older.transcript_hash = newer.transcript_hash
+  AND older.id < newer.id;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_video_quizzes_video_transcript
+    ON public.video_quizzes (video_id, transcript_hash);
 
 ALTER TABLE public.quiz_history ADD COLUMN IF NOT EXISTS video_id VARCHAR;
 ALTER TABLE public.quiz_history ADD COLUMN IF NOT EXISTS video_title VARCHAR;

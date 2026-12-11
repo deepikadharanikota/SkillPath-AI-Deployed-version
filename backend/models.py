@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, JSON, ForeignKey
+from sqlalchemy import Column, Integer, String, Float, JSON, ForeignKey, UniqueConstraint
 from sqlalchemy.orm import relationship
 from database import Base
 
@@ -79,10 +79,15 @@ class QuizHistory(Base):
     percentage = Column(Float, default=0.0)
     unanswered = Column(Integer, default=0)
     completed_at = Column(String, nullable=True)   # ISO timestamp
+    transcript_hash = Column(String, nullable=True)
+    response_time_seconds = Column(Float, nullable=True)
 
 class VideoQuiz(Base):
     """Stores reusable generated quiz question sets grounded in specific video transcripts."""
     __tablename__ = "video_quizzes"
+    __table_args__ = (
+        UniqueConstraint("video_id", "transcript_hash", name="uq_video_quizzes_video_transcript"),
+    )
     id = Column(Integer, primary_key=True, index=True)
     video_id = Column(String, index=True, nullable=False)
     video_title = Column(String, nullable=True)

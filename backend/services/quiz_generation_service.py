@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
 from services.openai_service import openai_service
-from services.transcript_service import transcript_service
+from services.transcript_service import compute_transcript_hash, transcript_service
 
 logger = logging.getLogger("skillpath.quiz_generation_service")
 logger.setLevel(logging.INFO)
@@ -61,16 +61,16 @@ STRICT INSTRUCTIONS:
 8. Avoid duplicate questions.
 9. Avoid questions that test exactly the same concept repeatedly.
 10. Match question difficulty to the requested learner level:
-    - Beginner: Definitions, core concepts, direct understanding, clear examples.
-    - Intermediate: Conceptual understanding, relationships between concepts, application of ideas.
-    - Advanced: Multi-step reasoning, scenario-based questions, analysis, and trade-offs.
+    - Beginner (Easy): Definitions, core concepts, direct understanding, clear examples.
+    - Intermediate (Medium): Conceptual understanding, relationships between concepts, application of ideas.
+    - Advanced (Hard): Multi-step reasoning, scenario-based questions, analysis, and trade-offs.
 11. Generate exactly four distinct, plausible answer options per MCQ (labeled with values 'A', 'B', 'C', 'D').
 12. Provide exactly one strictly correct answer per MCQ.
-13. Include a detailed, educational explanation for why that option is correct.
+13. Include a concise educational explanation for why that option is correct.
 14. Include the relevant transcript timestamp in seconds where the concept appears.
 15. Include a supporting transcript excerpt (verbatim or near-verbatim quote from the transcript) for every question.
 16. If a concept is not covered in the transcript, DO NOT generate questions about it.
-17. If the transcript does not contain enough information to generate the requested count of high-quality questions, generate fewer reliable questions rather than inventing content.
+17. Generate exactly the requested number of questions. If the transcript cannot support that count, do not invent questions.
 18. Do not reveal the correct answer in the question stem.
 19. Ensure distractors are plausible but demonstrably incorrect based on the transcript.
 
@@ -121,12 +121,13 @@ def _build_user_prompt(
 
     excerpts_block = "\n".join(sample_excerpts)
 
+    level_labels = {"beginner": "Easy", "intermediate": "Medium", "advanced": "Hard"}
     prompt = f"""VIDEO CONTEXT:
 Video ID: {video_id}
 Video Title: {video_title}
 Module: {module_name}
 Topic: {topic}
-Learner Difficulty: {difficulty}
+Learner Difficulty: {difficulty} ({level_labels.get(difficulty, difficulty)})
 Requested Question Count: {question_count}
 
 TIMESTAMPED SECTIONS SUMMARY:
@@ -179,8 +180,8 @@ def validate_question(
         opt_values.add(val)
         opt_labels.add(lbl.lower())
 
-    if len(opt_labels) < 4:
-        return False, "All four option labels must be unique (no duplicate answers)."
+    if opt_values != {"A", "B", "C", "D"} or len(opt_labels) != 4:
+        return False, "All four option labels must be unique and option values distinct."
 
     correct = str(q.get("correct_answer", "")).strip().upper()
     if not correct:
@@ -201,8 +202,8 @@ def validate_question(
             return False, f"Correct answer '{correct}' is not among option values {opt_values}."
 
     explanation = str(q.get("explanation", "")).strip()
-    if not explanation or len(explanation) < 8:
-        return False, "Explanation is missing or too brief."
+    if not explanation or len(explanation) < 8 or len(explanation) > 500:
+        return False, "Explanation is missing, too brief, or too long."
 
     # Supporting excerpt check
     excerpt = str(q.get("supporting_transcript_excerpt", "")).strip()
@@ -212,11 +213,22 @@ def validate_question(
     # Traceability check: verify excerpt keywords appear in transcript
     # Clean excerpt words
     excerpt_words = [w for w in re.findall(r'[a-zA-Z0-9]+', excerpt.lower()) if len(w) > 3]
-    if excerpt_words:
-        matches = sum(1 for w in excerpt_words if w in transcript_lower)
-        overlap_ratio = matches / len(excerpt_words)
-        if overlap_ratio < 0.6:
-            return False, f"Supporting excerpt is not traceable to the supplied transcript ({overlap_ratio:.0%} keyword match)."
+    if not excerpt_words:
+        return False, "Supporting transcript excerpt does not contain traceable text."
+    matches = sum(1 for w in excerpt_words if w in transcript_lower)
+    overlap_ratio = matches / len(excerpt_words)
+    if overlap_ratio < 0.6:
+        return False, f"Supporting excerpt is not traceable to the supplied transcript ({overlap_ratio:.0%} keyword match)."
+
+    meaningful_stem_words = {
+        word for word in re.findall(r"[a-zA-Z0-9]+", stem.lower())
+        if len(word) > 4 and word not in {
+            "which", "where", "what", "when", "whose", "about", "video",
+            "according", "following", "correct", "statement", "described", "explain"
+        }
+    }
+    if meaningful_stem_words and not meaningful_stem_words.intersection(excerpt_words):
+        return False, "Question stem is not grounded in its supporting transcript excerpt."
 
     # Timestamp check
     ts = q.get("transcript_timestamp")
@@ -250,6 +262,9 @@ def validate_and_filter_quiz(
     seen_stems = set()
 
     for idx, q in enumerate(questions):
+        if not isinstance(q, dict):
+            logger.warning(f"[Validation Filter] Discarding Q{idx + 1}: question must be a JSON object.")
+            continue
         is_valid, reason = validate_question(q, transcript_lower, video_duration)
         if not is_valid:
             logger.warning(f"[Validation Filter] Discarding Q{idx + 1}: {reason}")
@@ -346,6 +361,9 @@ def generate_video_quiz(
     """
     Generates, validates, and formats a complete video-specific quiz.
     """
+    if question_count != 15:
+        raise ValueError("Video quizzes must contain exactly 15 questions.")
+
     transcript_text = transcript_data.get("transcript", "")
     if not transcript_text or len(transcript_text.strip()) < 50:
         raise ValueError(f"Cannot generate quiz without valid transcript (length >= 50 chars) for video '{video_id}'.")
@@ -369,29 +387,55 @@ def generate_video_quiz(
     # Save sanitized development copy of prompt for debugging
     _save_debug_prompt(video_id, user_prompt)
 
-    # 3. Call OpenAI Service
-    logger.info(f"[Video Quiz Gen] Requesting {question_count} questions for video '{video_id}' at '{difficulty}'...")
-    gen_result = openai_service.generate_structured_quiz(
-        prompt=user_prompt,
-        system_prompt=SYSTEM_PROMPT,
-        temperature=0.25
-    )
+    # Retry once when the model returns valid JSON with an invalid/incomplete schema.
+    validation_error = None
+    for attempt in range(1, 3):
+        logger.info(
+            f"[Video Quiz Gen] Requesting {question_count} questions for "
+            f"video '{video_id}' at '{difficulty}' (attempt {attempt}/2)..."
+        )
+        attempt_prompt = user_prompt
+        if validation_error:
+            attempt_prompt += (
+                f"\nYour previous response failed validation: {validation_error} "
+                "Regenerate the entire quiz and correct this issue."
+            )
+        gen_result = openai_service.generate_structured_quiz(
+            prompt=attempt_prompt,
+            system_prompt=SYSTEM_PROMPT,
+            temperature=0.25
+        )
 
-    raw_data = gen_result.get("data", {})
-    raw_data["video_id"] = video_id
-    raw_data["video_title"] = video_title
-    raw_data["difficulty"] = difficulty
+        raw_data = gen_result.get("data", {})
+        if not isinstance(raw_data, dict) or not isinstance(raw_data.get("questions"), list):
+            validation_error = "LLM response must contain a questions array."
+            continue
 
-    # 4. Strictly validate all questions against transcript
-    validated_quiz = validate_and_filter_quiz(
-        raw_quiz_data=raw_data,
-        transcript_text=transcript_text,
-        video_duration=video_duration
-    )
+        raw_data["video_id"] = video_id
+        raw_data["video_title"] = video_title
+        raw_data["difficulty"] = difficulty
+        validated_quiz = validate_and_filter_quiz(
+            raw_quiz_data=raw_data,
+            transcript_text=transcript_text,
+            video_duration=video_duration
+        )
+        if len(validated_quiz["questions"]) == question_count:
+            break
+        validation_error = (
+            f"LLM returned {len(validated_quiz['questions'])} valid questions; "
+            f"exactly {question_count} are required."
+        )
+    else:
+        raise QuestionValidationError(
+            f"Could not generate a valid 15-question quiz for video '{video_id}': {validation_error}"
+        )
+
+    for question in validated_quiz["questions"]:
+        question["difficulty"] = difficulty
 
     # 5. Format for client and session grading
     formatted = format_quiz_for_client(validated_quiz)
-    formatted["transcript_hash"] = transcript_data.get("transcript_hash")
+    formatted["transcript_hash"] = compute_transcript_hash(transcript_text)
     formatted["model_used"] = gen_result.get("model")
     formatted["prompt_version"] = PROMPT_VERSION
     formatted["generation_duration_seconds"] = gen_result.get("duration_seconds")
