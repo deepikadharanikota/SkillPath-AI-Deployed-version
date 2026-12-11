@@ -1083,6 +1083,7 @@ export default function LearningView() {
 
                       <button
                         type="button"
+                        disabled={!isUnlocked}
                         onClick={(e) => {
                           e.stopPropagation();
                           navigateToVideoQuiz(video);
@@ -1091,19 +1092,22 @@ export default function LearningView() {
                           padding: '4px 10px',
                           fontSize: '0.75rem',
                           borderRadius: '6px',
-                          border: '1px solid rgba(16, 185, 129, 0.4)',
-                          backgroundColor: 'rgba(16, 185, 129, 0.12)',
-                          color: '#6ee7b7',
+                          border: isUnlocked ? '1px solid rgba(16, 185, 129, 0.4)' : '1px solid rgba(255, 255, 255, 0.12)',
+                          backgroundColor: isUnlocked ? 'rgba(16, 185, 129, 0.12)' : 'rgba(255, 255, 255, 0.04)',
+                          color: isUnlocked ? '#6ee7b7' : 'var(--text-muted)',
                           fontWeight: '600',
-                          cursor: 'pointer',
+                          cursor: isUnlocked ? 'pointer' : 'not-allowed',
+                          opacity: isUnlocked ? 1 : 0.6,
                           display: 'inline-flex',
                           alignItems: 'center',
                           gap: '4px'
                         }}
-                        title="Take quiz generated from this video's transcript"
+                        title={isUnlocked
+                          ? "Take quiz generated from this video's transcript"
+                          : `Complete all required videos (${completedCount}/${requiredCount}) to unlock quizzes`}
                       >
                         <Sparkles size={11} />
-                        <span>Take Quiz</span>
+                        <span>{isUnlocked ? 'Take Quiz' : 'Quiz Locked'}</span>
                       </button>
                     </div>
                   </div>
